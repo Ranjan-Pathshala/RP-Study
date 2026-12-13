@@ -1,0 +1,6 @@
+{
+  "name": "Ranjan Pathshala Study Hub",
+  "description": "Multi-user exam routine planner, 1-click steno & SSC routine presets, 30-day GK tracker, and live audio/video study groups with Google Apps Script sync.",
+  "requestFramePermissions": ["camera", "microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
