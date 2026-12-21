@@ -385,32 +385,31 @@ export function recommendRoutineCase(
   latestErrorPct: number
 ): { caseId: string; caseLabel: string; reason: string } {
   if (avgMockTotal > 0 && avgMockTotal < 165) {
-    const gapLow = Math.max(0, Math.round(180 - avgMockTotal));
-    const gapHigh = Math.max(0, Math.round(190 - avgMockTotal));
+    const gapTarget = Math.max(0, Math.round(185 - avgMockTotal));
     return {
       caseId: 'case-4-ssc-cbt-reset',
-      caseLabel: 'Case 4 · SSC CBT 180–190 & 98% Steno Reset',
-      reason: `Mock avg ${avgMockTotal.toFixed(0)}/200 (+${gapLow}–${gapHigh} marks to 180–190) — build CBT base + Patna HC + 98% accuracy.`,
+      caseLabel: 'Case 4 · Not Qualified in Any (185/200 SSC & 98%+ Steno)',
+      reason: `Mock avg ${avgMockTotal.toFixed(0)}/200 (+${gapTarget} marks to 185) — build SSC CBT base, Patna HC & 98%+ steno accuracy.`,
     };
   }
   if (latestWpm >= 110 && latestErrorPct <= 4) {
     return {
       caseId: 'case-3-dual-ahc-dhc',
-      caseLabel: 'Case 3 · Dual AHC PS + Delhi HC SPA',
-      reason: `${latestWpm} WPM (${latestErrorPct}% err) — ready for alternating 30m/45m clocks.`,
+      caseLabel: 'Case 3 · Qualified in Both (AHC PS + DHC)',
+      reason: `${latestWpm} WPM (${latestErrorPct}% err) — ready for dual AHC/DHC steno sprints + SSC 185+.`,
     };
   }
   if (latestWpm >= 105) {
     return {
       caseId: 'case-2-dhc-spa',
-      caseLabel: 'Case 2 · Delhi HC SPA (110 WPM + Mains)',
-      reason: `${latestWpm} WPM — sharpen 45m transcription + 250w Descriptive Mains.`,
+      caseLabel: 'Case 2 · Qualified in DHC (Typing Cleared → Steno)',
+      reason: `${latestWpm} WPM — sharpen DHC steno accuracy toward 98%+ alongside SSC 185+.`,
     };
   }
   return {
     caseId: 'case-1-ahc-ps',
-    caseLabel: 'Case 1 · AHC PS Stage-II Skill & Formatting',
-    reason: 'Focus on 100 WPM legal shorthand + 30m clock + MS Word formatting.',
+    caseLabel: 'Case 1 · Qualified in PS (86 CBT → Steno)',
+    reason: 'Focus on AHC PS Stage-II steno (98%+ accuracy) alongside SSC 185+ & Patna HC.',
   };
 }
 

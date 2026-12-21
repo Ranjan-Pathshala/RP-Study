@@ -1409,7 +1409,7 @@ export const DailyScheduleView: React.FC<DailyScheduleViewProps> = ({
         );
       })()}
 
-      {/* Morning Stenography Class Check-In (08:00–11:00 AM Mon–Fri) */}
+      {/* Morning Stenography Class Check-In (08:11–11:00 AM Mon–Fri) */}
       {showStenoTools && onLogStenoAttendance && (() => {
         const dayOfWeek = getDayOfWeekFromDate(selectedDate);
         const isWeekday = dayOfWeek !== 'Saturday' && dayOfWeek !== 'Sunday';
@@ -1435,7 +1435,7 @@ export const DailyScheduleView: React.FC<DailyScheduleViewProps> = ({
               <Sunrise className="w-4 h-4 accent-text shrink-0" />
               <div className="min-w-0">
                 <p className="text-xs font-bold text-slate-900 dark:text-white truncate">
-                  Offline Stenography Class (08:00–11:00 AM)
+                  Offline Stenography Class (08:11–11:00 AM)
                 </p>
                 <p className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
                   {attStats.monthKey}: {attStats.attended} attended · {attStats.missed} missed

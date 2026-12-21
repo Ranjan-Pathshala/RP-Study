@@ -1186,7 +1186,7 @@ export const AnalyticsView: React.FC<{
       `Ranjan Pathshala Study Hub — ${monthlyCard.monthKey} Consistency Card`,
       `Hours Studied: ${monthlyCard.hoursStudied}h`,
       `Task Execution: ${monthlyCard.tasksCompleted}/${monthlyCard.tasksTotal} (${monthlyCard.completionRate}%)`,
-      `Steno Class (08:00–11:00 AM): ${stenoLine}`,
+      `Steno Class (08:11–11:00 AM): ${stenoLine}`,
       `Full Mock Jump: ${jumpLine}`,
       `Current Streak: ${monthlyCard.currentStreak}d`,
       `Top Subject: ${monthlyCard.topSubject}`,
@@ -1236,7 +1236,7 @@ export const AnalyticsView: React.FC<{
       {
         label: 'STENO CLASS (MON–FRI)',
         value: monthlyCard.stenoRatePct !== null ? `${monthlyCard.stenoRatePct}%` : '—',
-        sub: monthlyCard.stenoTotal > 0 ? `${monthlyCard.stenoAttended}/${monthlyCard.stenoTotal} attended` : '08:00–11:00 AM',
+        sub: monthlyCard.stenoTotal > 0 ? `${monthlyCard.stenoAttended}/${monthlyCard.stenoTotal} attended` : '08:11–11:00 AM',
         color: '#fbbf24',
       },
       {

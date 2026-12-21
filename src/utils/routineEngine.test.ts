@@ -91,18 +91,20 @@ test('time conflict detection catches overlaps and allows adjacent slots', () =>
   assert.equal(hasTimeConflict(existing, '09:00', '08:30').conflict, true);
 });
 
-test('Case 3 dual routine alternates Mon/Wed/Fri vs Tue/Thu slots accurately', () => {
+test('Case 3 dual routine runs CBT Survival on weekdays and Full Mock on Saturday & Sunday', () => {
   const weekly = expandPdfCaseToWeeklyRoutine('case-3-dual-ahc-dhc', false);
-  const monAfternoon = weekly.find((s) => s.dayOfWeek === 'Monday' && s.startTime === '13:45');
-  const tueAfternoon = weekly.find((s) => s.dayOfWeek === 'Tuesday' && s.startTime === '13:45');
-  assert.ok(monAfternoon?.defaultTask?.includes('120-Min DHC Descriptive'));
-  assert.ok(tueAfternoon?.defaultTask?.includes('Dual AHC 30-Min Sprints'));
+  const monAfternoon = weekly.find((s) => s.dayOfWeek === 'Monday' && s.startTime === '16:00');
+  const satAfternoon = weekly.find((s) => s.dayOfWeek === 'Saturday' && s.startTime === '16:00');
+  const sunAfternoon = weekly.find((s) => s.dayOfWeek === 'Sunday' && s.startTime === '16:00');
+  assert.ok(monAfternoon?.defaultTask?.includes('CBT Survival Slot'));
+  assert.ok(satAfternoon?.defaultTask?.includes('CBT Survival Full Mock'));
+  assert.ok(sunAfternoon?.defaultTask?.includes('CBT Survival Full Mock'));
 });
 
 test('generateDailyTasksForDate produces non-overlapping ordered tasks', () => {
   const weekly = expandPdfCaseToWeeklyRoutine('case-1-ahc-ps', false);
   const tasks = generateDailyTasksForDate(weekly, '2026-12-14', 'case-1-ahc-ps');
-  assert.ok(tasks.length >= 8);
+  assert.ok(tasks.length >= 7);
   for (let i = 1; i < tasks.length; i++) {
     assert.ok(timeToMinutes(tasks[i].startTime) >= timeToMinutes(tasks[i - 1].endTime));
   }
@@ -1409,7 +1411,7 @@ test('v17 Mixed-section PYQ linkedTracker.sections auto-ticks chosen sections an
   assert.equal(afterAll?.full, true);
 });
 
-test('v18 Expanded 2016–2026 SSC PYQ catalog, 08:00–11:00 AM Offline Stenography Class (Mon–Fri), 11:00–12:00 PM Shorthand Session 1, and Sunday Catch-Up Buffer across Cases 1–4', () => {
+test('v18 Expanded 2016–2026 SSC PYQ catalog and personalized 7-slot timetable with Mon–Tue typing split and Sunday Catch-Up Buffer across Cases 1–4', () => {
   // Verify newly added real SSC exam dates across 2016–2026
   const hasExamDate = (match: string) =>
     ALL_PYQ_SHIFTS.some((s) => `${s.exam} ${s.examDate}`.includes(match));
@@ -1425,24 +1427,45 @@ test('v18 Expanded 2016–2026 SSC PYQ catalog, 08:00–11:00 AM Offline Stenogr
   assert.ok(hasExamDate('SSC JE Paper-1'), 'SSC JE Paper-1 missing');
   assert.ok(hasExamDate('SSC JHT Paper-1'), 'SSC JHT Paper-1 missing');
 
-  // Verify 08:00–11:00 AM is Offline Stenography Class (Mon–Fri ONLY), 11:00–12:00 PM is Shorthand Session 1 + Saturday Mock, and Sunday has Buffer
+  // Verify all 4 personalized cases match the uploaded PDF slots (08:11–11:00 Steno Offline Class + complete Sat/Sun)
   for (const preset of PDF_ROUTINE_PRESETS) {
-    const slot08 = preset.rows.find((r) => r.startTime === '08:00' && r.endTime === '11:00');
-    assert.ok(slot08, `${preset.id} missing 08:00–11:00 slot`);
+    const slot08 = preset.rows.find((r) => r.startTime === '08:11' && r.endTime === '11:00');
+    assert.ok(slot08, `${preset.id} missing 08:11–11:00 slot`);
     assert.equal(slot08.weekdaySubject, 'Shorthand');
-    assert.ok(/Offline Stenography Class/i.test(slot08.weekdayTask));
-    assert.ok(!/Offline (Typing|Stenography) Class/i.test(slot08.saturdayTask));
+    assert.ok(/Steno Offline Class/i.test(slot08.weekdayTask));
+    assert.ok(/No Offline Class/i.test(slot08.saturdayTask));
 
     const slot11 = preset.rows.find((r) => r.startTime === '11:00' && r.endTime === '12:00');
-    assert.ok(slot11, `${preset.id} missing 11:00–12:00 slot`);
-    assert.equal(slot11.weekdaySubject, 'Shorthand');
-    assert.ok(/Shorthand Session 1/i.test(slot11.weekdayTask));
-    assert.equal(slot11.saturdaySubject, 'Shorthand');
-    assert.ok(!/Offline (Typing|Stenography) Class/i.test(slot11.saturdayTask));
+    assert.ok(slot11?.isBreak, `${preset.id} should keep 11:00–12:00 as break/rest`);
+
+    const nonBreakRows = preset.rows.filter((r) => !r.isBreak);
+    assert.equal(nonBreakRows.length, 7, `${preset.id} should have 7 core study slots`);
+    for (const row of nonBreakRows) {
+      assert.ok(row.saturdaySubject.trim().length > 0 && row.saturdayTask.trim().length > 0);
+      assert.ok(row.sundaySubject.trim().length > 0 && row.sundayTask.trim().length > 0);
+    }
 
     const hasSundayBuffer = preset.rows.some((r) => r.sundaySubject === 'Buffer');
     assert.ok(hasSundayBuffer, `${preset.id} missing Sunday Catch-Up Buffer`);
   }
+
+  // Case-specific slot verification against PDF
+  const case1 = PDF_ROUTINE_PRESETS.find((p) => p.id === 'case-1-ahc-ps');
+  assert.ok(case1?.rows.some((r) => r.startTime === '12:00' && r.endTime === '13:30'));
+  assert.ok(case1?.rows.some((r) => r.startTime === '14:15' && r.endTime === '15:45'));
+  assert.ok(case1?.rows.some((r) => r.startTime === '20:30' && r.endTime === '23:00'));
+
+  const case3 = PDF_ROUTINE_PRESETS.find((p) => p.id === 'case-3-dual-ahc-dhc');
+  assert.ok(case3?.rows.some((r) => r.startTime === '06:15' && r.endTime === '07:00'));
+  assert.ok(case3?.rows.some((r) => r.startTime === '12:00' && r.endTime === '13:45'));
+  assert.ok(case3?.rows.some((r) => r.startTime === '14:30' && r.endTime === '15:30'));
+  assert.ok(case3?.rows.some((r) => r.startTime === '18:15' && r.endTime === '20:00'));
+
+  const case4 = PDF_ROUTINE_PRESETS.find((p) => p.id === 'case-4-ssc-reset');
+  assert.ok(case4?.rows.some((r) => r.startTime === '12:00' && r.endTime === '13:15'));
+  assert.ok(case4?.rows.some((r) => r.startTime === '13:45' && r.endTime === '15:45'));
+  assert.ok(case4?.rows.some((r) => r.startTime === '18:00' && r.endTime === '20:00'));
+  assert.ok(case4?.rows.some((r) => r.startTime === '20:45' && r.endTime === '23:00'));
 
   // Verify default extras initializes pyqWeeklyLogs & customPyqShifts as arrays
   const defaults = createDefaultExtras();

@@ -1,7 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import {
   Check,
-  FileText,
   Moon,
   Plus,
   RotateCcw,
@@ -214,7 +213,7 @@ export const PdfRoutinesView: React.FC<PdfRoutinesViewProps> = ({
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 flex items-center gap-1.5">
             <ShieldCheck className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
             <span>
-              4 built-in PDF cases + add your own Case 5, Case 6+. Safe switching auto-saves custom edits and keeps all completed tasks, streaks &amp; mocks intact.
+              4 personalized cases (Qualified in PS · DHC · Both · Not Qualified — 185/200 SSC &amp; 98%+ Steno) + add Case 5+. Safe switching keeps completed tasks, streaks &amp; mocks intact.
             </span>
           </p>
         </div>
@@ -260,15 +259,6 @@ export const PdfRoutinesView: React.FC<PdfRoutinesViewProps> = ({
               <span>Add New Case</span>
             </button>
           )}
-          <a
-            href={`${import.meta.env.BASE_URL}assets/aistudio/master_steno_routine_and_gk_bundle_fefe1005.pdf`}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-semibold rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap"
-          >
-            <FileText className="w-3.5 h-3.5" />
-            <span>View PDF</span>
-          </a>
         </div>
       </div>
 
