@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   ArrowRight,
   Calendar,
@@ -133,6 +133,8 @@ export const TasksGoalsHubView: React.FC<TasksGoalsHubViewProps> = ({
   const [taskPriority, setTaskPriority] = useState<PriorityQuadrant>('Q1');
   const [taskNotes, setTaskNotes] = useState('');
   const [taskBusy, setTaskBusy] = useState(false);
+  const taskBusyRef = useRef(false);
+  const goalBusyRef = useRef(false);
 
   // Minimal-input Goal Auto-Fit state
   const [goalSubject, setGoalSubject] = useState('English');
@@ -263,8 +265,10 @@ export const TasksGoalsHubView: React.FC<TasksGoalsHubViewProps> = ({
 
   const handleQuickAddTask = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (taskBusyRef.current) return;
     const title = taskTitle.trim();
     if (!title) return;
+    taskBusyRef.current = true;
     setTaskBusy(true);
     setFeedback(null);
     try {
@@ -287,6 +291,7 @@ export const TasksGoalsHubView: React.FC<TasksGoalsHubViewProps> = ({
     } catch (err) {
       showToast('err', err instanceof Error ? err.message : 'Could not add task.');
     } finally {
+      taskBusyRef.current = false;
       setTaskBusy(false);
     }
   };
@@ -325,6 +330,7 @@ export const TasksGoalsHubView: React.FC<TasksGoalsHubViewProps> = ({
 
   const handleApplyGoals = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (goalBusyRef.current) return;
     setFeedback(null);
     const current = buildCurrentGoalPayload();
     const list = current ? [...goalQueue, current] : [...goalQueue];
@@ -332,6 +338,7 @@ export const TasksGoalsHubView: React.FC<TasksGoalsHubViewProps> = ({
       showToast('err', 'Enter a goal name (e.g. Synonyms 1–200) to auto-fit.');
       return;
     }
+    goalBusyRef.current = true;
     setGoalBusy(true);
     try {
       const summary =
@@ -345,6 +352,7 @@ export const TasksGoalsHubView: React.FC<TasksGoalsHubViewProps> = ({
     } catch (err) {
       showToast('err', err instanceof Error ? err.message : 'Could not auto-fit goal.');
     } finally {
+      goalBusyRef.current = false;
       setGoalBusy(false);
     }
   };

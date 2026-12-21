@@ -2,7 +2,7 @@ node_modules/
 build/
 dist/
 dev-dist/
-data/
+/data/
 coverage/
 .playwright-cli/
 .DS_Store

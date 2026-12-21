@@ -89,14 +89,21 @@ export function getDayOfWeekFromDate(dateStr: string): DayOfWeek {
   return dayNames[d.getDay()] || 'Monday';
 }
 
+export function resolveCanonicalCaseId(caseId: string): string {
+  const trimmed = String(caseId || '').trim();
+  if (trimmed === 'case-4-ssc-cbt-reset') return 'case-4-ssc-reset';
+  return trimmed;
+}
+
 export function expandPdfCaseToWeeklyRoutine(
   caseId: string,
   includeBreaks = false,
   customCases: PdfRoutinePreset[] = []
 ): MasterRoutineSlot[] {
+  const canonicalId = resolveCanonicalCaseId(caseId);
   const preset: PdfRoutinePreset | undefined =
-    PDF_ROUTINE_PRESETS.find((p) => p.id === caseId) ||
-    customCases.find((p) => p.id === caseId);
+    PDF_ROUTINE_PRESETS.find((p) => p.id === canonicalId) ||
+    customCases.find((p) => p.id === canonicalId);
   if (!preset) return [];
 
   const slots: MasterRoutineSlot[] = [];
@@ -1700,6 +1707,146 @@ export function carryUnfinishedTasks(
   };
 }
 
+/**
+ * Rolls ALL unfinished (Pending / In Progress) tasks from any previous date
+ * (`t.date < targetDate`) forward into conflict-free free slots on `targetDate`.
+ * Existing completed tasks remain untouched in history.
+ */
+export function carryAllOverdueTasks(
+  allTasks: DailyTask[],
+  targetDate: string,
+  preferredStart?: string
+): {
+  tasks: DailyTask[];
+  movedCount: number;
+  fromDates: string[];
+  targetDate: string;
+  summary: string;
+} {
+  const cloned = allTasks.map((t) => ({ ...t }));
+  const overdue = cloned
+    .filter((t) => /^\d{4}-\d{2}-\d{2}$/.test(t.date) && t.date < targetDate && t.status !== 'Completed')
+    .sort((a, b) => a.date.localeCompare(b.date) || timeToMinutes(a.startTime) - timeToMinutes(b.startTime));
 
+  if (overdue.length === 0) {
+    return {
+      tasks: cloned,
+      movedCount: 0,
+      fromDates: [],
+      targetDate,
+      summary: `No unfinished previous-day tasks before ${targetDate}.`,
+    };
+  }
 
+  const fromDatesSet = new Set<string>();
+  const cleanPref = preferredStart ? cleanTimeDisplay(preferredStart) : '';
+  let cursorStartMins = cleanPref ? timeToMinutes(cleanPref) : -1;
 
+  for (const task of overdue) {
+    const originalDate = task.date;
+    fromDatesSet.add(originalDate);
+    const occupied = cloned.filter((t) => t.date === targetDate && t.id !== task.id);
+    const duration = Math.max(15, timeToMinutes(task.endTime) - timeToMinutes(task.startTime));
+
+    let desiredStart = task.startTime;
+    let desiredEnd = task.endTime;
+    if (cursorStartMins >= 0) {
+      const clampedStart = Math.max(5 * 60, Math.min(23 * 60 + 40 - duration, cursorStartMins));
+      desiredStart = minutesToTime(clampedStart);
+      desiredEnd = minutesToTime(clampedStart + duration);
+    }
+
+    const safeSlot = findNextFreeSlotOnDate(occupied, desiredStart, desiredEnd, task.id);
+    task.date = targetDate;
+    task.startTime = safeSlot.startTime;
+    task.endTime = safeSlot.endTime;
+    if (!task.notes.includes('[Carried from')) {
+      const tag = `[Carried from ${originalDate}]`;
+      task.notes = task.notes ? `${task.notes} · ${tag}` : tag;
+    }
+
+    if (cursorStartMins >= 0) {
+      cursorStartMins = timeToMinutes(safeSlot.endTime);
+    }
+  }
+
+  const fromDates = Array.from(fromDatesSet).sort();
+  return {
+    tasks: cloned,
+    movedCount: overdue.length,
+    fromDates,
+    targetDate,
+    summary: `Shifted ${overdue.length} unfinished task${overdue.length > 1 ? 's' : ''} from ${fromDates.length === 1 ? fromDates[0] : `${fromDates.length} previous days`} to ${targetDate}.`,
+  };
+}
+
+export interface SundayCatchUpPlan {
+  sundayDate: string;
+  weekStart: string;
+  items: DailyTask[];
+  totalPendingCount: number;
+  nextGkDay: number | null;
+  pendingPyqCount: number;
+}
+
+/**
+ * Gathers unfinished tasks before the upcoming Sunday Catch-Up Buffer, ranked
+ * by Eisenhower priority (Q1 -> Q4) and oldest date first, plus the next
+ * unchecked 30-Day GK day so Sunday stays focused and high-impact.
+ */
+export function buildSundayCatchUpPlan(
+  allTasks: DailyTask[],
+  referenceDate: string,
+  gkProgress?: Record<number, { done?: boolean; revised?: boolean }>,
+  pyqProgress?: Record<string, { full?: boolean; english?: boolean; reasoning?: boolean; ga?: boolean }>,
+  maxItems = 6
+): SundayCatchUpPlan {
+  const dayName = getDayOfWeekFromDate(referenceDate);
+  const sundayDate = dayName === 'Sunday' ? referenceDate : getNextSundayISO(referenceDate);
+  const weekStart = addDaysISO(sundayDate, -6);
+
+  const priorityRank: Record<PriorityQuadrant, number> = {
+    Q1: 0,
+    Q2: 1,
+    Q3: 2,
+    Q4: 3,
+  };
+
+  const pending = (Array.isArray(allTasks) ? allTasks : [])
+    .filter((t) => t && t.status !== 'Completed' && t.date < sundayDate && t.date >= weekStart)
+    .sort((a, b) => {
+      const pa = priorityRank[a.priority] ?? 2;
+      const pb = priorityRank[b.priority] ?? 2;
+      if (pa !== pb) return pa - pb;
+      if (a.date !== b.date) return a.date.localeCompare(b.date);
+      return a.startTime.localeCompare(b.startTime);
+    });
+
+  let nextGkDay: number | null = null;
+  if (gkProgress) {
+    for (let d = 1; d <= 30; d += 1) {
+      if (!gkProgress[d]?.done) {
+        nextGkDay = d;
+        break;
+      }
+    }
+  }
+
+  let pendingPyqCount = 0;
+  if (pyqProgress) {
+    for (const p of Object.values(pyqProgress)) {
+      if (p && (p.english || p.reasoning || p.ga) && !p.full) {
+        pendingPyqCount += 1;
+      }
+    }
+  }
+
+  return {
+    sundayDate,
+    weekStart,
+    items: pending.slice(0, maxItems),
+    totalPendingCount: pending.length,
+    nextGkDay,
+    pendingPyqCount,
+  };
+}

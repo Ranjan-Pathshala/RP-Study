@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowDown,
@@ -35,6 +35,7 @@ import {
   TESTBOOK_URL,
   calculateNegativePenalty,
   calculateTypingNetWpm,
+  computeScoreGapForecast,
   getMockExamTemplate,
   recommendRoutineCase,
 } from '../utils/studyToolkit';
@@ -72,8 +73,29 @@ export default function MockAuditView({
 }: MockAuditViewProps) {
   const [subTab, setSubTab] = useState<AuditSubTab>('scoreboard');
   const [showAddMock, setShowAddMock] = useState(false);
+  const [mockEntryMode, setMockEntryMode] = useState<'single' | 'batch-full' | 'batch-sectional'>('single');
+  const [historyFilter, setHistoryFilter] = useState<'all' | 'full' | 'sectional'>('all');
   const [showMockDetails, setShowMockDetails] = useState(false);
   const [showAddRp, setShowAddRp] = useState(false);
+  const [savingFlags, setSavingFlags] = useState<Record<string, boolean>>({});
+  const lockRef = useRef<Set<string>>(new Set());
+
+  const runLocked = async (key: string, fn: () => Promise<void>) => {
+    if (lockRef.current.has(key)) return;
+    lockRef.current.add(key);
+    setSavingFlags((prev) => ({ ...prev, [key]: true }));
+    try {
+      await fn();
+    } finally {
+      lockRef.current.delete(key);
+      setSavingFlags((prev) => {
+        if (!prev[key]) return prev;
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
+    }
+  };
 
   // Add Testbook Mock form
   const [mockTitle, setMockTitle] = useState('');
@@ -89,6 +111,30 @@ export default function MockAuditView({
   const [conceptGap, setConceptGap] = useState('');
   const [weakTopicsInput, setWeakTopicsInput] = useState('');
   const [testUrl, setTestUrl] = useState('');
+
+  // Batch Full Mock rows
+  const [batchFullRows, setBatchFullRows] = useState<
+    Array<{ id: string; date: string; title: string; eng: string; reas: string; gk: string; percentile: string }>
+  >([
+    { id: 'bf-1', date: todayDate, title: '', eng: '', reas: '', gk: '', percentile: '' },
+    { id: 'bf-2', date: todayDate, title: '', eng: '', reas: '', gk: '', percentile: '' },
+  ]);
+
+  // Batch Sectional Test rows
+  const [batchSecRows, setBatchSecRows] = useState<
+    Array<{
+      id: string;
+      date: string;
+      title: string;
+      sectionKey: 'english' | 'reasoning' | 'ga' | 'mixed';
+      score: string;
+      maxMarks: string;
+      percentile: string;
+    }>
+  >([
+    { id: 'bs-1', date: todayDate, title: '', sectionKey: 'english', score: '', maxMarks: '100', percentile: '' },
+    { id: 'bs-2', date: todayDate, title: '', sectionKey: 'reasoning', score: '', maxMarks: '50', percentile: '' },
+  ]);
 
   // Add RP Skill Log form
   const [rpWpm, setRpWpm] = useState('');
@@ -172,12 +218,25 @@ export default function MockAuditView({
     vocabOws: 0,
   };
 
-  // Averages & Recommendation
+  const fullMockLogs = useMemo(
+    () => mockLogs.filter((m) => (m.testKind || 'full') === 'full'),
+    [mockLogs]
+  );
+
+  const filteredHistoryLogs = useMemo(() => {
+    if (historyFilter === 'full') return fullMockLogs;
+    if (historyFilter === 'sectional') {
+      return mockLogs.filter((m) => m.testKind === 'sectional');
+    }
+    return mockLogs;
+  }, [mockLogs, fullMockLogs, historyFilter]);
+
+  // Averages & Recommendation (Full CBTs only so /50 sectionals don't skew /200 avg)
   const averages = useMemo(() => {
-    if (mockLogs.length === 0) {
+    if (fullMockLogs.length === 0) {
       return { eng: 0, reas: 0, gk: 0, total: 0, percentile: 0 };
     }
-    const recent = mockLogs.slice(-5);
+    const recent = fullMockLogs.slice(-5);
     const avg = (fn: (m: TestbookMockEntry) => number) =>
       recent.reduce((acc, item) => acc + fn(item), 0) / recent.length;
     return {
@@ -187,7 +246,7 @@ export default function MockAuditView({
       total: Number(avg((m) => m.total).toFixed(1)),
       percentile: Number(avg((m) => m.percentile).toFixed(1)),
     };
-  }, [mockLogs]);
+  }, [fullMockLogs]);
 
   const latestRp: RpSkillLogEntry | undefined = rpLogs[rpLogs.length - 1];
 
@@ -251,127 +310,299 @@ export default function MockAuditView({
 
   const handleSaveMock = async (e: React.FormEvent) => {
     e.preventDefault();
-    const engN = Number(eng) || 0;
-    const reasN = Number(reas) || 0;
-    const gkN = Number(gk) || 0;
-    const totalN = Number((engN + reasN + gkN).toFixed(2));
-    const safeUrl = normalizeSafeUrl(testUrl.trim()) || TESTBOOK_URL;
-    const entry: TestbookMockEntry = {
-      id: `mock-${Date.now()}`,
-      date: todayDate,
-      title: mockTitle.trim() || `${template.shortLabel} #${mockLogs.length + 1}`,
-      templateId: template.id,
-      totalMax: template.totalMax,
-      eng: engN,
-      reas: reasN,
-      gk: gkN,
-      total: totalN,
-      percentile: Number(percentile) || 0,
-      wrongCount: Number(wrongCount) || 0,
-      guessedCount: Number(guessedCount) || 0,
-      negativePerWrong: template.negativePerWrong,
-      mistakes: {
-        silly: Number(silly) || 0,
-        timePressure: Number(timePressure) || 0,
-        blindGuess: Number(blindGuess) || 0,
-        conceptGap: Number(conceptGap) || 0,
-      },
-      weakTopics: weakTopicsInput
-        .split(',')
-        .map((s) => s.trim())
-        .filter(Boolean),
-      testUrl: safeUrl,
-    };
-    try {
-      await onUpdateExtras({ mockLogs: [...mockLogs, entry] });
-      setMockTitle('');
-      setEng('');
-      setReas('');
-      setGk('');
-      setPercentile('');
-      setWrongCount('');
-      setGuessedCount('');
-      setSilly('');
-      setTimePressure('');
-      setBlindGuess('');
-      setConceptGap('');
-      setWeakTopicsInput('');
-      setTestUrl('');
-      setShowAddMock(false);
-      setShowMockDetails(false);
-      notifyStatus(`Logged ${entry.title} (${totalN}/${template.totalMax}).`);
-    } catch (err) {
-      notifyStatus(err instanceof Error ? err.message : 'Unable to save mock log.', 4000);
+    await runLocked('mock', async () => {
+      const engN = Number(eng) || 0;
+      const reasN = Number(reas) || 0;
+      const gkN = Number(gk) || 0;
+      const totalN = Number((engN + reasN + gkN).toFixed(2));
+      const safeUrl = normalizeSafeUrl(testUrl.trim()) || TESTBOOK_URL;
+      const entry: TestbookMockEntry = {
+        id: `mock-${Date.now()}`,
+        date: todayDate,
+        title: mockTitle.trim() || `${template.shortLabel} #${mockLogs.length + 1}`,
+        templateId: template.id,
+        totalMax: template.totalMax,
+        eng: engN,
+        reas: reasN,
+        gk: gkN,
+        total: totalN,
+        percentile: Number(percentile) || 0,
+        wrongCount: Number(wrongCount) || 0,
+        guessedCount: Number(guessedCount) || 0,
+        negativePerWrong: template.negativePerWrong,
+        mistakes: {
+          silly: Number(silly) || 0,
+          timePressure: Number(timePressure) || 0,
+          blindGuess: Number(blindGuess) || 0,
+          conceptGap: Number(conceptGap) || 0,
+        },
+        weakTopics: weakTopicsInput
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean),
+        testKind: 'full',
+        testUrl: safeUrl,
+      };
+      try {
+        await onUpdateExtras({ mockLogs: [...mockLogs, entry] });
+        setMockTitle('');
+        setEng('');
+        setReas('');
+        setGk('');
+        setPercentile('');
+        setWrongCount('');
+        setGuessedCount('');
+        setSilly('');
+        setTimePressure('');
+        setBlindGuess('');
+        setConceptGap('');
+        setWeakTopicsInput('');
+        setTestUrl('');
+        setShowAddMock(false);
+        setShowMockDetails(false);
+        notifyStatus(`Logged ${entry.title} (${totalN}/${template.totalMax}).`);
+      } catch (err) {
+        notifyStatus(err instanceof Error ? err.message : 'Unable to save mock log.', 4000);
+      }
+    });
+  };
+
+  const defaultMaxForSection = (key: 'english' | 'reasoning' | 'ga' | 'mixed'): string => {
+    if (key === 'english') return String(template.sections[0].max);
+    if (key === 'reasoning') return String(template.sections[1].max);
+    if (key === 'ga') return String(template.sections[2].max);
+    return String(template.totalMax);
+  };
+
+  const addBatchFullRows = (count: number) => {
+    const now = Date.now();
+    setBatchFullRows((prev) => [
+      ...prev,
+      ...Array.from({ length: count }, (_, i) => ({
+        id: `bf-${now}-${i}-${Math.random().toString(36).slice(2, 5)}`,
+        date: todayDate,
+        title: '',
+        eng: '',
+        reas: '',
+        gk: '',
+        percentile: '',
+      })),
+    ]);
+  };
+
+  const addBatchSecRows = (
+    count: number,
+    sec: 'english' | 'reasoning' | 'ga' | 'mixed' = 'english'
+  ) => {
+    const now = Date.now();
+    const maxStr = defaultMaxForSection(sec);
+    setBatchSecRows((prev) => [
+      ...prev,
+      ...Array.from({ length: count }, (_, i) => ({
+        id: `bs-${now}-${i}-${Math.random().toString(36).slice(2, 5)}`,
+        date: todayDate,
+        title: '',
+        sectionKey: sec,
+        score: '',
+        maxMarks: maxStr,
+        percentile: '',
+      })),
+    ]);
+  };
+
+  const handleSaveBatchFull = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const populated = batchFullRows.filter(
+      (r) => r.eng.trim() !== '' || r.reas.trim() !== '' || r.gk.trim() !== '' || r.title.trim() !== ''
+    );
+    if (populated.length === 0) {
+      notifyStatus('Enter scores for at least one full mock row.', 3000);
+      return;
     }
+    await runLocked('mock-batch', async () => {
+      const baseTs = Date.now();
+      const newEntries: TestbookMockEntry[] = populated.map((r, idx) => {
+        const engN = Number(r.eng) || 0;
+        const reasN = Number(r.reas) || 0;
+        const gkN = Number(r.gk) || 0;
+        const totalN = Number((engN + reasN + gkN).toFixed(2));
+        return {
+          id: `mock-${baseTs}-${idx}`,
+          date: r.date || todayDate,
+          title: r.title.trim() || `${template.shortLabel} Full #${fullMockLogs.length + idx + 1}`,
+          templateId: template.id,
+          testKind: 'full',
+          totalMax: template.totalMax,
+          eng: engN,
+          reas: reasN,
+          gk: gkN,
+          total: totalN,
+          percentile: Number(r.percentile) || 0,
+          wrongCount: 0,
+          guessedCount: 0,
+          negativePerWrong: template.negativePerWrong,
+          mistakes: { silly: 0, timePressure: 0, blindGuess: 0, conceptGap: 0 },
+          weakTopics: [],
+          testUrl: TESTBOOK_URL,
+        };
+      });
+      try {
+        await onUpdateExtras({ mockLogs: [...mockLogs, ...newEntries] });
+        setBatchFullRows([
+          { id: `bf-${baseTs}-r1`, date: todayDate, title: '', eng: '', reas: '', gk: '', percentile: '' },
+          { id: `bf-${baseTs}-r2`, date: todayDate, title: '', eng: '', reas: '', gk: '', percentile: '' },
+        ]);
+        setShowAddMock(false);
+        notifyStatus(`Saved ${newEntries.length} full mock test${newEntries.length > 1 ? 's' : ''}.`);
+      } catch (err) {
+        notifyStatus(err instanceof Error ? err.message : 'Unable to save batch mocks.', 4000);
+      }
+    });
+  };
+
+  const handleSaveBatchSectional = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const populated = batchSecRows.filter((r) => r.score.trim() !== '' || r.title.trim() !== '');
+    if (populated.length === 0) {
+      notifyStatus('Enter scores for at least one sectional test row.', 3000);
+      return;
+    }
+    await runLocked('mock-batch', async () => {
+      const baseTs = Date.now();
+      const labelForSec = {
+        english: 'English',
+        reasoning: 'Reasoning',
+        ga: 'GK / GA',
+        mixed: 'Mixed',
+      } as const;
+      const newEntries: TestbookMockEntry[] = populated.map((r, idx) => {
+        const sc = Number(r.score) || 0;
+        const maxM = Number(r.maxMarks) || Number(defaultMaxForSection(r.sectionKey)) || 50;
+        return {
+          id: `mock-${baseTs}-s${idx}`,
+          date: r.date || todayDate,
+          title: r.title.trim() || `${labelForSec[r.sectionKey]} Sectional #${idx + 1}`,
+          templateId: template.id,
+          testKind: 'sectional',
+          sectionKey: r.sectionKey,
+          sectionMax: maxM,
+          totalMax: maxM,
+          eng: r.sectionKey === 'english' ? sc : 0,
+          reas: r.sectionKey === 'reasoning' ? sc : 0,
+          gk: r.sectionKey === 'ga' ? sc : 0,
+          total: sc,
+          percentile: Number(r.percentile) || 0,
+          wrongCount: 0,
+          guessedCount: 0,
+          negativePerWrong: template.negativePerWrong,
+          mistakes: { silly: 0, timePressure: 0, blindGuess: 0, conceptGap: 0 },
+          weakTopics: [],
+          testUrl: TESTBOOK_URL,
+        };
+      });
+      try {
+        await onUpdateExtras({ mockLogs: [...mockLogs, ...newEntries] });
+        setBatchSecRows([
+          {
+            id: `bs-${baseTs}-r1`,
+            date: todayDate,
+            title: '',
+            sectionKey: 'english',
+            score: '',
+            maxMarks: defaultMaxForSection('english'),
+            percentile: '',
+          },
+          {
+            id: `bs-${baseTs}-r2`,
+            date: todayDate,
+            title: '',
+            sectionKey: 'reasoning',
+            score: '',
+            maxMarks: defaultMaxForSection('reasoning'),
+            percentile: '',
+          },
+        ]);
+        setShowAddMock(false);
+        notifyStatus(`Saved ${newEntries.length} sectional test${newEntries.length > 1 ? 's' : ''}.`);
+      } catch (err) {
+        notifyStatus(err instanceof Error ? err.message : 'Unable to save sectional tests.', 4000);
+      }
+    });
   };
 
   const handleSaveRpLog = async (e: React.FormEvent) => {
     e.preventDefault();
-    const entry: RpSkillLogEntry = {
-      id: `rp-${Date.now()}`,
-      date: todayDate,
-      wpm: Number(rpWpm) || 100,
-      errorPct: Number(rpErrorPct) || 0,
-      passageType: rpPassageType.trim() || 'Skill Dictation / Typing',
-      notes: rpNotes.trim(),
-    };
-    try {
-      await onUpdateExtras({ rpSkillLogs: [...rpLogs, entry] });
-      setRpWpm('');
-      setRpErrorPct('');
-      setRpNotes('');
-      setShowAddRp(false);
-      notifyStatus(`Saved ${entry.wpm} WPM skill log.`);
-    } catch (err) {
-      notifyStatus(err instanceof Error ? err.message : 'Unable to save skill log.', 4000);
-    }
+    await runLocked('rp', async () => {
+      const entry: RpSkillLogEntry = {
+        id: `rp-${Date.now()}`,
+        date: todayDate,
+        wpm: Number(rpWpm) || 100,
+        errorPct: Number(rpErrorPct) || 0,
+        passageType: rpPassageType.trim() || 'Skill Dictation / Typing',
+        notes: rpNotes.trim(),
+      };
+      try {
+        await onUpdateExtras({ rpSkillLogs: [...rpLogs, entry] });
+        setRpWpm('');
+        setRpErrorPct('');
+        setRpNotes('');
+        setShowAddRp(false);
+        notifyStatus(`Saved ${entry.wpm} WPM skill log.`);
+      } catch (err) {
+        notifyStatus(err instanceof Error ? err.message : 'Unable to save skill log.', 4000);
+      }
+    });
   };
 
   const handleScheduleReattempt = async (mock: TestbookMockEntry) => {
-    const targetDate = addDays(mock.date || todayDate, 14);
-    setBusyMsg(`Scheduling ${mock.title}...`);
-    try {
-      const maxMarks = mock.totalMax || template.totalMax;
-      await onScheduleTask({
-        date: targetDate,
-        startTime: '13:45',
-        endTime: '15:45',
-        autoSlot: true,
-        subject: 'Mock Re-Attempt (14d)',
-        taskName: `Re-attempt: ${mock.title} (Prev: ${mock.total}/${maxMarks})`,
-        status: 'Pending',
-        notes: `Target +15 marks over previous ${mock.total}/${maxMarks}`,
-        priority: 'Q1',
-        refLink: normalizeSafeUrl(mock.testUrl || '') || TESTBOOK_URL,
-      });
-      const updated = mockLogs.map((m) =>
-        m.id === mock.id ? { ...m, reattemptDate: targetDate } : m
-      );
-      await onUpdateExtras({ mockLogs: updated });
-      notifyStatus(`Scheduled re-attempt for ${targetDate}.`);
-    } catch (err) {
-      notifyStatus(err instanceof Error ? err.message : 'Could not schedule re-attempt.', 4000);
-    }
+    await runLocked(`reattempt:${mock.id}`, async () => {
+      const targetDate = addDays(mock.date || todayDate, 14);
+      setBusyMsg(`Scheduling ${mock.title}...`);
+      try {
+        const maxMarks = mock.totalMax || template.totalMax;
+        await onScheduleTask({
+          date: targetDate,
+          startTime: '13:45',
+          endTime: '15:45',
+          autoSlot: true,
+          subject: 'Mock Re-Attempt (14d)',
+          taskName: `Re-attempt: ${mock.title} (Prev: ${mock.total}/${maxMarks})`,
+          status: 'Pending',
+          notes: `Target +15 marks over previous ${mock.total}/${maxMarks}`,
+          priority: 'Q1',
+          refLink: normalizeSafeUrl(mock.testUrl || '') || TESTBOOK_URL,
+        });
+        const updated = mockLogs.map((m) =>
+          m.id === mock.id ? { ...m, reattemptDate: targetDate } : m
+        );
+        await onUpdateExtras({ mockLogs: updated });
+        notifyStatus(`Scheduled re-attempt for ${targetDate}.`);
+      } catch (err) {
+        notifyStatus(err instanceof Error ? err.message : 'Could not schedule re-attempt.', 4000);
+      }
+    });
   };
 
   const handleAddSink = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!sinkTopic.trim()) return;
-    const entry = {
-      id: `sink-${Date.now()}`,
-      date: todayDate,
-      topic: sinkTopic.trim(),
-      seconds: Number(sinkSeconds) || 60,
-      notes: sinkNotes.trim(),
-    };
-    try {
-      await onUpdateExtras({ reasoningSinks: [entry, ...sinks] });
-      setSinkTopic('');
-      setSinkSeconds('');
-      setSinkNotes('');
-    } catch (err) {
-      notifyStatus(err instanceof Error ? err.message : 'Unable to add time sink.', 4000);
-    }
+    await runLocked('sink', async () => {
+      const entry = {
+        id: `sink-${Date.now()}`,
+        date: todayDate,
+        topic: sinkTopic.trim(),
+        seconds: Number(sinkSeconds) || 60,
+        notes: sinkNotes.trim(),
+      };
+      try {
+        await onUpdateExtras({ reasoningSinks: [entry, ...sinks] });
+        setSinkTopic('');
+        setSinkSeconds('');
+        setSinkNotes('');
+      } catch (err) {
+        notifyStatus(err instanceof Error ? err.message : 'Unable to add time sink.', 4000);
+      }
+    });
   };
 
   const handleUpdateDrill = async (
@@ -487,8 +718,8 @@ export default function MockAuditView({
     }
   };
 
-  // SVG chart points for Marks & Percentile
-  const chartData = mockLogs.slice(-10);
+  // SVG chart points for Full CBT Marks & Percentile
+  const chartData = fullMockLogs.slice(-10);
   const svgW = 540;
   const svgH = 160;
   const padX = 28;
@@ -669,24 +900,132 @@ export default function MockAuditView({
       {/* TAB 1: SCOREBOARD & LOGS */}
       {subTab === 'scoreboard' && (
         <div className="space-y-5">
-          {/* Fast 3-Number Mock Log Form (Optional analysis collapsed by default) */}
+          {/* 180–190 Gap Forecast Card */}
+          {(() => {
+            const forecast = computeScoreGapForecast(extras.mockLogs || [], 180, 190);
+            return (
+              <div className="surface-card rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="space-y-0.5">
+                    <h3 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
+                      <Target className="w-4 h-4 accent-text" />
+                      <span>180–190 Gap Forecast (SSC Steno /200)</span>
+                    </h3>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      {forecast.usingBaseline
+                        ? 'Baseline 140/200 (Eng 78 · Reas 41 · GK 21) — auto-updates from your full mocks.'
+                        : `Avg of last ${forecast.sampleCount} full mock${forecast.sampleCount > 1 ? 's' : ''}: ${forecast.currentTotal}/200`}
+                      {forecast.trendPerMock !== null && (
+                        <span>
+                          {' '}· Trend {forecast.trendPerMock >= 0 ? `+${forecast.trendPerMock}` : forecast.trendPerMock}/mock
+                          {forecast.estMocksToLow !== null && forecast.estMocksToLow > 0
+                            ? ` (~${forecast.estMocksToLow} mocks to 180)`
+                            : ''}
+                        </span>
+                      )}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={Boolean(savingFlags['gap-drill'])}
+                    onClick={() =>
+                      runLocked('gap-drill', async () => {
+                        const sec = forecast.topFocusSection;
+                        await onScheduleTask({
+                          date: todayDate,
+                          startTime: '18:00',
+                          endTime: '19:00',
+                          subject: sec.key === 'eng' ? 'English' : sec.key === 'reas' ? 'Reasoning' : 'GK & GS',
+                          taskName: `Gap Boost Drill: ${sec.label} (+${sec.gap180} marks to 180 target)`,
+                          priority: 'Q1',
+                          status: 'Pending',
+                          notes: 'Auto-scheduled from 180–190 Gap Forecast Card',
+                          refLink: TESTBOOK_URL,
+                          autoSlot: true,
+                        });
+                        setBusyMsg(`Scheduled ${sec.label} Gap Boost Drill on ${todayDate}.`);
+                      })
+                    }
+                    className="px-3 py-1.5 rounded-lg btn-accent text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-60 cursor-pointer"
+                  >
+                    <CalendarPlus className="w-3.5 h-3.5" />
+                    <span>Schedule {forecast.topFocusSection.label} Drill</span>
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  {forecast.sections.map((sec) => {
+                    const isTop = sec.key === forecast.topFocusSection.key && sec.gap180 > 0;
+                    return (
+                      <div
+                        key={sec.key}
+                        className={`p-3 rounded-xl border ${
+                          isTop
+                            ? 'bg-amber-50/70 dark:bg-amber-950/25 border-amber-200 dark:border-amber-800/70'
+                            : 'bg-slate-50 dark:bg-slate-950 border-slate-200/80 dark:border-slate-800'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2 text-xs">
+                          <span className="font-bold text-slate-900 dark:text-white">
+                            {sec.label}
+                          </span>
+                          <span className="font-mono font-semibold text-slate-700 dark:text-slate-200 tabular-nums">
+                            {sec.currentAvg}/{sec.maxMarks}
+                          </span>
+                        </div>
+                        <div className="w-full h-2 rounded-full bg-slate-200/90 dark:bg-slate-800 mt-2 overflow-hidden">
+                          <div
+                            className={`h-full rounded-full transition-all ${
+                              isTop ? 'bg-amber-500' : 'bg-indigo-600 dark:bg-indigo-400'
+                            }`}
+                            style={{ width: `${sec.pctOf180}%` }}
+                          />
+                        </div>
+                        <div className="flex items-center justify-between gap-2 mt-1.5 text-[11px] text-slate-600 dark:text-slate-400 tabular-nums">
+                          <span>180 tgt: {sec.target180} ({sec.gap180 > 0 ? `-${sec.gap180}` : 'Hit'})</span>
+                          <span>190 tgt: {sec.target190} ({sec.gap190 > 0 ? `-${sec.gap190}` : 'Hit'})</span>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                <p className="text-[11px] text-slate-600 dark:text-slate-400">
+                  Gap to <strong>180</strong>: <span className="font-mono font-semibold tabular-nums">{forecast.gapToLow > 0 ? `-${forecast.gapToLow}` : 'Reached!'}</span>
+                  {' '}· Gap to <strong>190</strong>: <span className="font-mono font-semibold tabular-nums">{forecast.gapToHigh > 0 ? `-${forecast.gapToHigh}` : 'Reached!'}</span>
+                  {forecast.topFocusSection.gap180 > 0 && (
+                    <span> · Fastest jump: <strong>{forecast.topFocusSection.label}</strong> (+{forecast.topFocusSection.gap180} marks)</span>
+                  )}
+                </p>
+              </div>
+            );
+          })()}
+
+          {/* Fast Mock Log / Batch Full Mocks / Batch Sectional Tests */}
           {showAddMock && (
-            <form
-              onSubmit={handleSaveMock}
-              className="surface-card rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 space-y-3"
-            >
-              <div className="flex items-center justify-between gap-2">
-                <div>
-                  <h3 className="text-sm font-bold text-slate-900 dark:text-white">
-                    Fast Mock Log (Just 3 Scores)
-                  </h3>
-                  <p className="text-[11px] text-slate-500">
-                    Total:{' '}
-                    <span className="font-mono font-bold text-slate-900 dark:text-white">
-                      {((Number(eng) || 0) + (Number(reas) || 0) + (Number(gk) || 0)).toFixed(2)}
-                    </span>
-                    /{template.totalMax} · Title defaults to {template.shortLabel} #{mockLogs.length + 1}
-                  </p>
+            <div className="surface-card rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {(
+                    [
+                      { id: 'single', label: 'Single Mock' },
+                      { id: 'batch-full', label: 'Multiple Full Mocks' },
+                      { id: 'batch-sectional', label: 'Multiple Sectional Tests' },
+                    ] as const
+                  ).map((mode) => (
+                    <button
+                      key={mode.id}
+                      type="button"
+                      onClick={() => setMockEntryMode(mode.id)}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold cursor-pointer transition-colors ${
+                        mockEntryMode === mode.id
+                          ? 'btn-accent'
+                          : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
+                      }`}
+                    >
+                      {mode.label}
+                    </button>
+                  ))}
                 </div>
                 <button
                   type="button"
@@ -696,6 +1035,364 @@ export default function MockAuditView({
                   Close
                 </button>
               </div>
+
+              {mockEntryMode === 'batch-full' && (
+                <form onSubmit={handleSaveBatchFull} className="space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="text-[11px] text-slate-500">
+                      Add multiple full {template.totalMax}-mark CBTs at once. Blank rows are skipped.
+                    </p>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => addBatchFullRows(1)}
+                        className="px-2 py-1 rounded-md text-[11px] font-semibold bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 cursor-pointer"
+                      >
+                        +1 Row
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => addBatchFullRows(3)}
+                        className="px-2 py-1 rounded-md text-[11px] font-semibold bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 cursor-pointer"
+                      >
+                        +3 Rows
+                      </button>
+                    </div>
+                  </div>
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left text-[11px] min-w-[680px]">
+                      <thead>
+                        <tr className="text-slate-500 border-b border-slate-100 dark:border-slate-800">
+                          <th className="py-1.5 pr-2 font-semibold">Date</th>
+                          <th className="py-1.5 pr-2 font-semibold">Test / Shift Title</th>
+                          <th className="py-1.5 pr-2 font-semibold">Eng (/{template.sections[0].max})</th>
+                          <th className="py-1.5 pr-2 font-semibold">Reas (/{template.sections[1].max})</th>
+                          <th className="py-1.5 pr-2 font-semibold">GK (/{template.sections[2].max})</th>
+                          <th className="py-1.5 pr-2 font-semibold">Total</th>
+                          <th className="py-1.5 pr-2 font-semibold">%ile</th>
+                          <th className="py-1.5 w-8"></th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70">
+                        {batchFullRows.map((row) => {
+                          const rowTotal = (Number(row.eng) || 0) + (Number(row.reas) || 0) + (Number(row.gk) || 0);
+                          return (
+                            <tr key={row.id}>
+                              <td className="py-1.5 pr-2">
+                                <input
+                                  type="date"
+                                  value={row.date}
+                                  onChange={(e) =>
+                                    setBatchFullRows((prev) =>
+                                      prev.map((x) => (x.id === row.id ? { ...x, date: e.target.value } : x))
+                                    )
+                                  }
+                                  className="px-2 py-1 rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 font-mono text-[11px] text-slate-900 dark:text-white"
+                                />
+                              </td>
+                              <td className="py-1.5 pr-2">
+                                <input
+                                  type="text"
+                                  placeholder="e.g. Steno 09 Sep S1"
+                                  value={row.title}
+                                  onChange={(e) =>
+                                    setBatchFullRows((prev) =>
+                                      prev.map((x) => (x.id === row.id ? { ...x, title: e.target.value } : x))
+                                    )
+                                  }
+                                  className="w-full px-2 py-1 rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-[11px] text-slate-900 dark:text-white"
+                                />
+                              </td>
+                              <td className="py-1.5 pr-2">
+                                <input
+                                  type="number"
+                                  step="0.25"
+                                  min={0}
+                                  max={template.sections[0].max}
+                                  value={row.eng}
+                                  onChange={(e) =>
+                                    setBatchFullRows((prev) =>
+                                      prev.map((x) => (x.id === row.id ? { ...x, eng: e.target.value } : x))
+                                    )
+                                  }
+                                  className="w-16 px-2 py-1 rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 font-mono text-[11px] text-slate-900 dark:text-white"
+                                />
+                              </td>
+                              <td className="py-1.5 pr-2">
+                                <input
+                                  type="number"
+                                  step="0.25"
+                                  min={0}
+                                  max={template.sections[1].max}
+                                  value={row.reas}
+                                  onChange={(e) =>
+                                    setBatchFullRows((prev) =>
+                                      prev.map((x) => (x.id === row.id ? { ...x, reas: e.target.value } : x))
+                                    )
+                                  }
+                                  className="w-16 px-2 py-1 rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 font-mono text-[11px] text-slate-900 dark:text-white"
+                                />
+                              </td>
+                              <td className="py-1.5 pr-2">
+                                <input
+                                  type="number"
+                                  step="0.25"
+                                  min={0}
+                                  max={template.sections[2].max}
+                                  value={row.gk}
+                                  onChange={(e) =>
+                                    setBatchFullRows((prev) =>
+                                      prev.map((x) => (x.id === row.id ? { ...x, gk: e.target.value } : x))
+                                    )
+                                  }
+                                  className="w-16 px-2 py-1 rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 font-mono text-[11px] text-slate-900 dark:text-white"
+                                />
+                              </td>
+                              <td className="py-1.5 pr-2 font-mono font-bold text-slate-900 dark:text-white">
+                                {rowTotal.toFixed(1)}
+                              </td>
+                              <td className="py-1.5 pr-2">
+                                <input
+                                  type="number"
+                                  step="0.1"
+                                  min={0}
+                                  max={100}
+                                  value={row.percentile}
+                                  onChange={(e) =>
+                                    setBatchFullRows((prev) =>
+                                      prev.map((x) => (x.id === row.id ? { ...x, percentile: e.target.value } : x))
+                                    )
+                                  }
+                                  className="w-16 px-2 py-1 rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 font-mono text-[11px] text-slate-900 dark:text-white"
+                                />
+                              </td>
+                              <td className="py-1.5">
+                                {batchFullRows.length > 1 && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setBatchFullRows((prev) => prev.filter((x) => x.id !== row.id))
+                                    }
+                                    className="p-1 text-slate-400 hover:text-rose-500 cursor-pointer"
+                                    title="Remove row"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                )}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                  <div className="flex justify-end">
+                    <button
+                      type="submit"
+                      disabled={savingFlags['mock-batch']}
+                      className="btn-accent px-4 py-1.5 rounded-lg text-xs font-semibold cursor-pointer disabled:opacity-50"
+                    >
+                      {savingFlags['mock-batch']
+                        ? 'Saving…'
+                        : `Save All Full Mocks (${batchFullRows.filter((r) => r.eng || r.reas || r.gk || r.title).length})`}
+                    </button>
+                  </div>
+                </form>
+              )}
+
+              {mockEntryMode === 'batch-sectional' && (
+                <form onSubmit={handleSaveBatchSectional} className="space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="text-[11px] text-slate-500">
+                      Log multiple sectional tests (English, Reasoning, GK, or Mixed) together. Kept separate from Full CBT averages.
+                    </p>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => addBatchSecRows(1, 'english')}
+                        className="px-2 py-1 rounded-md text-[11px] font-semibold bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 cursor-pointer"
+                      >
+                        + Eng
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => addBatchSecRows(1, 'reasoning')}
+                        className="px-2 py-1 rounded-md text-[11px] font-semibold bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 cursor-pointer"
+                      >
+                        + Reas
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => addBatchSecRows(1, 'ga')}
+                        className="px-2 py-1 rounded-md text-[11px] font-semibold bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 cursor-pointer"
+                      >
+                        + GK
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => addBatchSecRows(3, 'english')}
+                        className="px-2 py-1 rounded-md text-[11px] font-semibold bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 cursor-pointer"
+                      >
+                        +3 Rows
+                      </button>
+                    </div>
+                  </div>
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left text-[11px] min-w-[660px]">
+                      <thead>
+                        <tr className="text-slate-500 border-b border-slate-100 dark:border-slate-800">
+                          <th className="py-1.5 pr-2 font-semibold">Date</th>
+                          <th className="py-1.5 pr-2 font-semibold">Section</th>
+                          <th className="py-1.5 pr-2 font-semibold">Test Name</th>
+                          <th className="py-1.5 pr-2 font-semibold">Score</th>
+                          <th className="py-1.5 pr-2 font-semibold">Out Of</th>
+                          <th className="py-1.5 pr-2 font-semibold">%ile</th>
+                          <th className="py-1.5 w-8"></th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70">
+                        {batchSecRows.map((row) => (
+                          <tr key={row.id}>
+                            <td className="py-1.5 pr-2">
+                              <input
+                                type="date"
+                                value={row.date}
+                                onChange={(e) =>
+                                  setBatchSecRows((prev) =>
+                                    prev.map((x) => (x.id === row.id ? { ...x, date: e.target.value } : x))
+                                  )
+                                }
+                                className="px-2 py-1 rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 font-mono text-[11px] text-slate-900 dark:text-white"
+                              />
+                            </td>
+                            <td className="py-1.5 pr-2">
+                              <select
+                                value={row.sectionKey}
+                                onChange={(e) => {
+                                  const nextSec = e.target.value as 'english' | 'reasoning' | 'ga' | 'mixed';
+                                  setBatchSecRows((prev) =>
+                                    prev.map((x) =>
+                                      x.id === row.id
+                                        ? {
+                                            ...x,
+                                            sectionKey: nextSec,
+                                            maxMarks: defaultMaxForSection(nextSec),
+                                          }
+                                        : x
+                                    )
+                                  );
+                                }}
+                                className="px-2 py-1 rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-[11px] text-slate-900 dark:text-white"
+                              >
+                                <option value="english">English</option>
+                                <option value="reasoning">Reasoning</option>
+                                <option value="ga">GK / GA</option>
+                                <option value="mixed">Mixed</option>
+                              </select>
+                            </td>
+                            <td className="py-1.5 pr-2">
+                              <input
+                                type="text"
+                                placeholder="e.g. PYST #12 Cloze/Eng"
+                                value={row.title}
+                                onChange={(e) =>
+                                  setBatchSecRows((prev) =>
+                                    prev.map((x) => (x.id === row.id ? { ...x, title: e.target.value } : x))
+                                  )
+                                }
+                                className="w-full px-2 py-1 rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-[11px] text-slate-900 dark:text-white"
+                              />
+                            </td>
+                            <td className="py-1.5 pr-2">
+                              <input
+                                type="number"
+                                step="0.25"
+                                min={0}
+                                value={row.score}
+                                onChange={(e) =>
+                                  setBatchSecRows((prev) =>
+                                    prev.map((x) => (x.id === row.id ? { ...x, score: e.target.value } : x))
+                                  )
+                                }
+                                className="w-16 px-2 py-1 rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 font-mono text-[11px] text-slate-900 dark:text-white"
+                              />
+                            </td>
+                            <td className="py-1.5 pr-2">
+                              <input
+                                type="number"
+                                min={1}
+                                max={300}
+                                value={row.maxMarks}
+                                onChange={(e) =>
+                                  setBatchSecRows((prev) =>
+                                    prev.map((x) => (x.id === row.id ? { ...x, maxMarks: e.target.value } : x))
+                                  )
+                                }
+                                className="w-16 px-2 py-1 rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 font-mono text-[11px] text-slate-900 dark:text-white"
+                              />
+                            </td>
+                            <td className="py-1.5 pr-2">
+                              <input
+                                type="number"
+                                step="0.1"
+                                min={0}
+                                max={100}
+                                value={row.percentile}
+                                onChange={(e) =>
+                                  setBatchSecRows((prev) =>
+                                    prev.map((x) => (x.id === row.id ? { ...x, percentile: e.target.value } : x))
+                                  )
+                                }
+                                className="w-16 px-2 py-1 rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 font-mono text-[11px] text-slate-900 dark:text-white"
+                              />
+                            </td>
+                            <td className="py-1.5">
+                              {batchSecRows.length > 1 && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setBatchSecRows((prev) => prev.filter((x) => x.id !== row.id))
+                                  }
+                                  className="p-1 text-slate-400 hover:text-rose-500 cursor-pointer"
+                                  title="Remove row"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              )}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                  <div className="flex justify-end">
+                    <button
+                      type="submit"
+                      disabled={savingFlags['mock-batch']}
+                      className="btn-accent px-4 py-1.5 rounded-lg text-xs font-semibold cursor-pointer disabled:opacity-50"
+                    >
+                      {savingFlags['mock-batch']
+                        ? 'Saving…'
+                        : `Save All Sectionals (${batchSecRows.filter((r) => r.score || r.title).length})`}
+                    </button>
+                  </div>
+                </form>
+              )}
+
+              {mockEntryMode === 'single' && (
+                <form onSubmit={handleSaveMock} className="space-y-3">
+                  <div>
+                    <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                      Fast Mock Log (Just 3 Scores)
+                    </h3>
+                    <p className="text-[11px] text-slate-500">
+                      Total:{' '}
+                      <span className="font-mono font-bold text-slate-900 dark:text-white">
+                        {((Number(eng) || 0) + (Number(reas) || 0) + (Number(gk) || 0)).toFixed(2)}
+                      </span>
+                      /{template.totalMax} · Title defaults to {template.shortLabel} #{fullMockLogs.length + 1}
+                    </p>
+                  </div>
               <div className="grid grid-cols-1 sm:grid-cols-4 gap-2.5">
                 <label className="text-[11px] text-slate-500 flex flex-col gap-1">
                   {template.sections[0].label} (/{template.sections[0].max})
@@ -846,12 +1543,15 @@ export default function MockAuditView({
                 </button>
                 <button
                   type="submit"
-                  className="btn-accent px-4 py-1.5 rounded-lg text-xs font-semibold cursor-pointer"
+                  disabled={savingFlags.mock}
+                  className="btn-accent px-4 py-1.5 rounded-lg text-xs font-semibold cursor-pointer disabled:opacity-50"
                 >
-                  Save Mock Entry
+                  {savingFlags.mock ? 'Saving…' : 'Save Mock Entry'}
                 </button>
               </div>
-            </form>
+                </form>
+              )}
+            </div>
           )}
 
           {/* Quick RP Skill Log Form */}
@@ -949,9 +1649,10 @@ export default function MockAuditView({
               <div className="flex justify-end">
                 <button
                   type="submit"
-                  className="btn-accent px-4 py-1.5 rounded-lg text-xs font-semibold cursor-pointer"
+                  disabled={savingFlags.rp}
+                  className="btn-accent px-4 py-1.5 rounded-lg text-xs font-semibold cursor-pointer disabled:opacity-50"
                 >
-                  Save RP Skill Log
+                  {savingFlags.rp ? 'Saving…' : 'Save RP Skill Log'}
                 </button>
               </div>
             </form>
@@ -1335,38 +2036,88 @@ export default function MockAuditView({
                 showStenoTools ? 'lg:col-span-2' : 'lg:col-span-3'
               } surface-card rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden`}
             >
-              <div className="px-4 py-3 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between">
+              <div className="px-4 py-3 border-b border-slate-100 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
                 <h3 className="text-sm font-bold text-slate-900 dark:text-white">
-                  Mock Exam History ({mockLogs.length})
+                  Mock Exam History ({filteredHistoryLogs.length})
                 </h3>
-                <span className="text-[11px] font-mono text-slate-400">
-                  14-Day Re-Attempt Loop
-                </span>
+                <div className="flex items-center gap-1">
+                  {(
+                    [
+                      { id: 'all', label: 'All' },
+                      { id: 'full', label: `Full (${fullMockLogs.length})` },
+                      { id: 'sectional', label: `Sectional (${mockLogs.length - fullMockLogs.length})` },
+                    ] as const
+                  ).map((f) => (
+                    <button
+                      key={f.id}
+                      type="button"
+                      onClick={() => setHistoryFilter(f.id)}
+                      className={`px-2 py-0.5 rounded-md text-[11px] font-semibold cursor-pointer ${
+                        historyFilter === f.id
+                          ? 'accent-soft-bg'
+                          : 'text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800'
+                      }`}
+                    >
+                      {f.label}
+                    </button>
+                  ))}
+                </div>
               </div>
               <div className="divide-y divide-slate-100 dark:divide-slate-800">
-                {mockLogs.length === 0 && (
+                {filteredHistoryLogs.length === 0 && (
                   <div className="p-6 text-center text-xs text-slate-400">
-                    No mock logs yet.
+                    No mock logs in this filter yet.
                   </div>
                 )}
-                {[...mockLogs].reverse().map((m) => (
+                {[...filteredHistoryLogs].reverse().map((m) => {
+                  const isSectional = m.testKind === 'sectional';
+                  const secLabel =
+                    m.sectionKey === 'english'
+                      ? 'Eng'
+                      : m.sectionKey === 'reasoning'
+                        ? 'Reas'
+                        : m.sectionKey === 'ga'
+                          ? 'GK'
+                          : 'Mix';
+                  return (
                   <div
                     key={m.id}
                     className="px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2"
                   >
                     <div className="min-w-0">
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
                         <span className="text-xs font-semibold text-slate-900 dark:text-white truncate">
                           {m.title}
+                        </span>
+                        <span
+                          className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${
+                            isSectional
+                              ? 'bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300'
+                              : 'bg-indigo-50 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-300'
+                          }`}
+                        >
+                          {isSectional ? `Sectional · ${secLabel}` : 'Full CBT'}
                         </span>
                         <span className="text-[11px] font-mono text-slate-400">{m.date}</span>
                       </div>
                       <div className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400 mt-0.5">
-                        {template.sections[0].label.slice(0, 6)} {m.eng} · {template.sections[1].label.slice(0, 6)} {m.reas} · {template.sections[2].label.slice(0, 6)} {m.gk} ·{' '}
-                        <strong className="text-slate-900 dark:text-white">
-                          {m.total}/{m.totalMax || template.totalMax}
-                        </strong>{' '}
-                        · {m.percentile}%ile
+                        {isSectional ? (
+                          <>
+                            {secLabel}{' '}
+                            <strong className="text-slate-900 dark:text-white">
+                              {m.total}/{m.sectionMax || m.totalMax || template.totalMax}
+                            </strong>
+                            {m.percentile > 0 ? ` · ${m.percentile}%ile` : ''}
+                          </>
+                        ) : (
+                          <>
+                            {template.sections[0].label.slice(0, 6)} {m.eng} · {template.sections[1].label.slice(0, 6)} {m.reas} · {template.sections[2].label.slice(0, 6)} {m.gk} ·{' '}
+                            <strong className="text-slate-900 dark:text-white">
+                              {m.total}/{m.totalMax || template.totalMax}
+                            </strong>{' '}
+                            · {m.percentile}%ile
+                          </>
+                        )}
                       </div>
                     </div>
                     <div className="flex items-center gap-1.5 shrink-0">
@@ -1403,7 +2154,8 @@ export default function MockAuditView({
                       </button>
                     </div>
                   </div>
-                ))}
+                  );
+                })}
               </div>
             </div>
 
@@ -1538,9 +2290,10 @@ export default function MockAuditView({
               />
               <button
                 type="submit"
-                className="btn-accent px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer"
+                disabled={savingFlags.sink}
+                className="btn-accent px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer disabled:opacity-50"
               >
-                Log Sink
+                {savingFlags.sink ? 'Logging…' : 'Log Sink'}
               </button>
               <input
                 value={sinkNotes}

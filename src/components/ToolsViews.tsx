@@ -1,7 +1,8 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Award,
+  Bell,
   BookOpen,
   BookOpenCheck,
   Briefcase,
@@ -10,6 +11,7 @@ import {
   CheckCircle2,
   Clock,
   Copy,
+  Download,
   ExternalLink,
   FileCheck2,
   Flame,
@@ -53,6 +55,8 @@ import {
 } from '../utils/routineEngine';
 import {
   build90DayHeatmap,
+  computeExamFormAlerts,
+  computeMonthlyConsistencyCard,
   computePracticeSplit,
   computePreExamTaper,
   computeSleepCorrelation,
@@ -1153,6 +1157,147 @@ export const AnalyticsView: React.FC<{
   const months = Object.entries(data.monthlyConsistency).sort(([a], [b]) => b.localeCompare(a));
   const subjects = Object.entries(data.subjectDurations).sort(([, a], [, b]) => b - a);
 
+  const monthOptions = useMemo(() => {
+    const cur = (todayDate || getLocalDateISO()).slice(0, 7);
+    const set = new Set<string>([cur, ...months.map(([m]) => m)]);
+    return Array.from(set).sort((a, b) => b.localeCompare(a));
+  }, [todayDate, months]);
+
+  const [selectedMonth, setSelectedMonth] = useState(() => (todayDate || getLocalDateISO()).slice(0, 7));
+  const [monthlyCardNotice, setMonthlyCardNotice] = useState<string | null>(null);
+
+  const monthlyCard = useMemo(
+    () => computeMonthlyConsistencyCard(tasks, extras, selectedMonth, data.currentStreak),
+    [tasks, extras, selectedMonth, data.currentStreak]
+  );
+
+  const handleCopyMonthlyCard = async () => {
+    const stenoLine =
+      monthlyCard.stenoRatePct !== null
+        ? `${monthlyCard.stenoAttended}/${monthlyCard.stenoTotal} (${monthlyCard.stenoRatePct}%)`
+        : 'Not logged yet';
+    const jumpLine =
+      monthlyCard.mockJump !== null
+        ? `${monthlyCard.mockJump >= 0 ? '+' : ''}${monthlyCard.mockJump} marks (${monthlyCard.mockStartScore} → ${monthlyCard.mockLatestScore})`
+        : monthlyCard.mockCount === 1
+          ? `${monthlyCard.mockLatestScore}/200 (1 mock)`
+          : 'No full mocks';
+    const text = [
+      `Ranjan Pathshala Study Hub — ${monthlyCard.monthKey} Consistency Card`,
+      `Hours Studied: ${monthlyCard.hoursStudied}h`,
+      `Task Execution: ${monthlyCard.tasksCompleted}/${monthlyCard.tasksTotal} (${monthlyCard.completionRate}%)`,
+      `Steno Class (08:00–11:00 AM): ${stenoLine}`,
+      `Full Mock Jump: ${jumpLine}`,
+      `Current Streak: ${monthlyCard.currentStreak}d`,
+      `Top Subject: ${monthlyCard.topSubject}`,
+    ].join('\n');
+    try {
+      await navigator.clipboard.writeText(text);
+      setMonthlyCardNotice('Monthly summary copied to clipboard!');
+    } catch {
+      setMonthlyCardNotice('Clipboard unavailable — please copy from the card.');
+    }
+    window.setTimeout(() => setMonthlyCardNotice(null), 3200);
+  };
+
+  const handleDownloadMonthlyPng = () => {
+    const canvas = document.createElement('canvas');
+    canvas.width = 1080;
+    canvas.height = 620;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const grad = ctx.createLinearGradient(0, 0, 1080, 620);
+    grad.addColorStop(0, '#0f172a');
+    grad.addColorStop(0.55, '#1e293b');
+    grad.addColorStop(1, '#312e81');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, 1080, 620);
+
+    // Subtle accent bar
+    ctx.fillStyle = '#6366f1';
+    ctx.fillRect(0, 0, 1080, 10);
+
+    ctx.fillStyle = '#a5b4fc';
+    ctx.font = 'bold 20px system-ui, -apple-system, sans-serif';
+    ctx.fillText('RANJAN PATHSHALA STUDY HUB', 56, 76);
+
+    ctx.fillStyle = '#ffffff';
+    ctx.font = 'bold 42px system-ui, -apple-system, sans-serif';
+    ctx.fillText(`Monthly Consistency Card · ${monthlyCard.monthKey}`, 56, 132);
+
+    ctx.fillStyle = '#cbd5e1';
+    ctx.font = '18px system-ui, -apple-system, sans-serif';
+    ctx.fillText('SSC & Stenographer Focused Preparation Report', 56, 168);
+
+    const tiles: { label: string; value: string; sub: string; color: string }[] = [
+      { label: 'HOURS STUDIED', value: `${monthlyCard.hoursStudied}h`, sub: 'Completed slots', color: '#818cf8' },
+      { label: 'TASK EXECUTION', value: `${monthlyCard.completionRate}%`, sub: `${monthlyCard.tasksCompleted}/${monthlyCard.tasksTotal} done`, color: '#34d399' },
+      {
+        label: 'STENO CLASS (MON–FRI)',
+        value: monthlyCard.stenoRatePct !== null ? `${monthlyCard.stenoRatePct}%` : '—',
+        sub: monthlyCard.stenoTotal > 0 ? `${monthlyCard.stenoAttended}/${monthlyCard.stenoTotal} attended` : '08:00–11:00 AM',
+        color: '#fbbf24',
+      },
+      {
+        label: 'FULL MOCK JUMP',
+        value:
+          monthlyCard.mockJump !== null
+            ? `${monthlyCard.mockJump >= 0 ? '+' : ''}${monthlyCard.mockJump}`
+            : monthlyCard.mockLatestScore !== null
+              ? `${monthlyCard.mockLatestScore}`
+              : '—',
+        sub:
+          monthlyCard.mockCount >= 2
+            ? `${monthlyCard.mockStartScore} → ${monthlyCard.mockLatestScore}`
+            : `${monthlyCard.mockCount} full mock(s)`,
+        color: '#38bdf8',
+      },
+      { label: 'CURRENT STREAK', value: `${monthlyCard.currentStreak}d`, sub: 'No-Zero-Day run', color: '#fb923c' },
+      { label: 'TOP SUBJECT', value: monthlyCard.topSubject.slice(0, 14), sub: 'Most hours logged', color: '#e879f9' },
+    ];
+
+    tiles.forEach((tile, i) => {
+      const col = i % 3;
+      const row = Math.floor(i / 3);
+      const x = 56 + col * 328;
+      const y = 212 + row * 168;
+      ctx.fillStyle = 'rgba(255,255,255,0.07)';
+      ctx.beginPath();
+      ctx.roundRect(x, y, 308, 144, 18);
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(255,255,255,0.14)';
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+
+      ctx.fillStyle = '#94a3b8';
+      ctx.font = 'bold 14px system-ui, -apple-system, sans-serif';
+      ctx.fillText(tile.label, x + 24, y + 36);
+
+      ctx.fillStyle = tile.color;
+      ctx.font = 'bold 40px system-ui, -apple-system, sans-serif';
+      ctx.fillText(tile.value, x + 24, y + 88);
+
+      ctx.fillStyle = '#cbd5e1';
+      ctx.font = '15px system-ui, -apple-system, sans-serif';
+      ctx.fillText(tile.sub, x + 24, y + 120);
+    });
+
+    ctx.fillStyle = '#94a3b8';
+    ctx.font = '15px system-ui, -apple-system, sans-serif';
+    ctx.fillText(`Generated ${new Date().toISOString().slice(0, 10)} · Ranjan Pathshala`, 56, 582);
+
+    const url = canvas.toDataURL('image/png');
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `ranjan-pathshala-consistency-${monthlyCard.monthKey}.png`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setMonthlyCardNotice(`Downloaded PNG card for ${monthlyCard.monthKey}.`);
+    window.setTimeout(() => setMonthlyCardNotice(null), 3200);
+  };
+
   return (
     <div className="space-y-6">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
@@ -1224,6 +1369,109 @@ export const AnalyticsView: React.FC<{
               {weeklySummary.weakestSubject
                 ? `${weeklySummary.weakestSubject.subject} (${weeklySummary.weakestSubject.completionPct}%)`
                 : 'All balanced'}
+            </p>
+          </div>
+        </div>
+      </div>
+
+      {/* Shareable Monthly Consistency Card */}
+      <div className="surface-card rounded-2xl border border-slate-200 dark:border-slate-800 bg-gradient-to-br from-slate-900 via-slate-800 to-indigo-950 text-white p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <p className="text-[10px] font-bold tracking-widest uppercase text-indigo-300">
+              Ranjan Pathshala · Shareable Monthly Card
+            </p>
+            <h2 className="text-base font-bold mt-0.5 flex items-center gap-2">
+              <Share2 className="w-4 h-4 text-indigo-300" />
+              <span>Monthly Consistency Report ({monthlyCard.monthKey})</span>
+            </h2>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <select
+              value={selectedMonth}
+              onChange={(e) => setSelectedMonth(e.target.value)}
+              aria-label="Select month for consistency card"
+              className="px-2.5 py-1.5 rounded-lg bg-white/10 border border-white/20 text-xs font-mono text-white cursor-pointer"
+            >
+              {monthOptions.map((m) => (
+                <option key={m} value={m} className="text-slate-900">
+                  {m}
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              onClick={handleCopyMonthlyCard}
+              className="px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 border border-white/20 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <Copy className="w-3.5 h-3.5" />
+              <span>Copy Summary</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleDownloadMonthlyPng}
+              className="px-3 py-1.5 rounded-lg bg-indigo-500 hover:bg-indigo-400 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>Download PNG</span>
+            </button>
+          </div>
+        </div>
+        {monthlyCardNotice && (
+          <p role="status" className="text-xs font-semibold text-emerald-300">
+            {monthlyCardNotice}
+          </p>
+        )}
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
+          <div className="p-3 rounded-xl bg-white/10 border border-white/10">
+            <p className="text-[10px] font-semibold uppercase text-slate-300">Hours</p>
+            <p className="text-lg font-bold font-mono tabular-nums text-indigo-300 mt-0.5">
+              {monthlyCard.hoursStudied}h
+            </p>
+          </div>
+          <div className="p-3 rounded-xl bg-white/10 border border-white/10">
+            <p className="text-[10px] font-semibold uppercase text-slate-300">Execution</p>
+            <p className="text-lg font-bold font-mono tabular-nums text-emerald-300 mt-0.5">
+              {monthlyCard.completionRate}%
+            </p>
+            <p className="text-[10px] text-slate-300 tabular-nums">
+              {monthlyCard.tasksCompleted}/{monthlyCard.tasksTotal}
+            </p>
+          </div>
+          <div className="p-3 rounded-xl bg-white/10 border border-white/10">
+            <p className="text-[10px] font-semibold uppercase text-slate-300">Steno Class</p>
+            <p className="text-lg font-bold font-mono tabular-nums text-amber-300 mt-0.5">
+              {monthlyCard.stenoRatePct !== null ? `${monthlyCard.stenoRatePct}%` : '—'}
+            </p>
+            <p className="text-[10px] text-slate-300 tabular-nums">
+              {monthlyCard.stenoTotal > 0 ? `${monthlyCard.stenoAttended}/${monthlyCard.stenoTotal}` : '08–11 AM'}
+            </p>
+          </div>
+          <div className="p-3 rounded-xl bg-white/10 border border-white/10">
+            <p className="text-[10px] font-semibold uppercase text-slate-300">Mock Jump</p>
+            <p className="text-lg font-bold font-mono tabular-nums text-sky-300 mt-0.5">
+              {monthlyCard.mockJump !== null
+                ? `${monthlyCard.mockJump >= 0 ? '+' : ''}${monthlyCard.mockJump}`
+                : monthlyCard.mockLatestScore !== null
+                  ? monthlyCard.mockLatestScore
+                  : '—'}
+            </p>
+            <p className="text-[10px] text-slate-300 tabular-nums">
+              {monthlyCard.mockCount >= 2
+                ? `${monthlyCard.mockStartScore} → ${monthlyCard.mockLatestScore}`
+                : `${monthlyCard.mockCount} mock(s)`}
+            </p>
+          </div>
+          <div className="p-3 rounded-xl bg-white/10 border border-white/10">
+            <p className="text-[10px] font-semibold uppercase text-slate-300">Streak</p>
+            <p className="text-lg font-bold font-mono tabular-nums text-orange-300 mt-0.5">
+              {monthlyCard.currentStreak}d
+            </p>
+          </div>
+          <div className="p-3 rounded-xl bg-white/10 border border-white/10">
+            <p className="text-[10px] font-semibold uppercase text-slate-300">Top Subject</p>
+            <p className="text-sm font-bold text-fuchsia-300 mt-1 truncate">
+              {monthlyCard.topSubject}
             </p>
           </div>
         </div>
@@ -1698,8 +1946,19 @@ export const ExamsView: React.FC<{
   // Exam Forms & Admit Card Tracker inputs
   const [formExamName, setFormExamName] = useState('');
   const [formLastDate, setFormLastDate] = useState('');
+  const [formExamDate, setFormExamDate] = useState('');
+  const [formLeadDays, setFormLeadDays] = useState(7);
   const [formRollNumber, setFormRollNumber] = useState('');
   const [formPortalUrl, setFormPortalUrl] = useState('');
+  const [formBusy, setFormBusy] = useState(false);
+  const [modalBusy, setModalBusy] = useState(false);
+  const formLockRef = useRef(false);
+  const modalLockRef = useRef(false);
+
+  const formAlerts = useMemo(
+    () => computeExamFormAlerts(examForms, todayDate || getLocalDateISO()),
+    [examForms, todayDate]
+  );
 
   const activeBagChecks = examBagChecklists[selectedBagKey] || {};
   const bagDoneCount = EXAM_BAG_ITEMS.filter((i) => activeBagChecks[i.key]).length;
@@ -1716,6 +1975,9 @@ export const ExamsView: React.FC<{
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (modalLockRef.current) return;
+    modalLockRef.current = true;
+    setModalBusy(true);
     try {
       if (modalType === 'exam') {
         await onAddExam({ title: title.trim(), date });
@@ -1727,31 +1989,47 @@ export const ExamsView: React.FC<{
       setModalType(null);
     } catch (err) {
       setHolidayMsg(err instanceof Error ? err.message : 'Unable to save item.');
+    } finally {
+      modalLockRef.current = false;
+      setModalBusy(false);
     }
   };
 
   const handleAddForm = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!formExamName.trim()) return;
-    const entry: ExamFormEntry = {
-      id: `form-${Date.now()}`,
-      examName: formExamName.trim(),
-      lastDate: formLastDate || 'TBD',
-      applied: false,
-      feePaid: false,
-      admitCardReady: false,
-      rollNumber: formRollNumber.trim(),
-      portalUrl: formPortalUrl.trim(),
-    };
-    await onUpdateExamForms([entry, ...examForms]);
-    setFormExamName('');
-    setFormLastDate('');
-    setFormRollNumber('');
+    if (formLockRef.current || !formExamName.trim()) return;
+    formLockRef.current = true;
+    setFormBusy(true);
+    try {
+      const entry: ExamFormEntry = {
+        id: `form-${Date.now()}`,
+        examName: formExamName.trim(),
+        lastDate: formLastDate || 'TBD',
+        examDate: formExamDate || undefined,
+        leadDays: Math.max(1, Math.min(60, Number(formLeadDays) || 7)),
+        applied: false,
+        feePaid: false,
+        cityIntimationReady: false,
+        admitCardReady: false,
+        rollNumber: formRollNumber.trim(),
+        portalUrl: formPortalUrl.trim(),
+      };
+      await onUpdateExamForms([entry, ...examForms]);
+      setFormExamName('');
+      setFormLastDate('');
+      setFormExamDate('');
+      setFormLeadDays(7);
+      setFormRollNumber('');
+      setFormPortalUrl('');
+    } finally {
+      formLockRef.current = false;
+      setFormBusy(false);
+    }
   };
 
   const toggleFormFlag = async (
     id: string,
-    field: 'applied' | 'feePaid' | 'admitCardReady'
+    field: 'applied' | 'feePaid' | 'cityIntimationReady' | 'admitCardReady'
   ) => {
     await onUpdateExamForms(
       examForms.map((f) => (f.id === id ? { ...f, [field]: !f[field] } : f))
@@ -1950,6 +2228,31 @@ export const ExamsView: React.FC<{
           <span className="text-xs font-mono text-slate-400">{examForms.length} active</span>
         </div>
 
+        {formAlerts.length > 0 && (
+          <div className="rounded-xl border border-amber-300/80 dark:border-amber-800 bg-amber-50/80 dark:bg-amber-950/30 p-3 space-y-1.5">
+            <p className="text-xs font-bold text-amber-900 dark:text-amber-200 flex items-center gap-1.5">
+              <Bell className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
+              <span>{formAlerts.length} Form &amp; Admit Card Expiry Alert{formAlerts.length > 1 ? 's' : ''}</span>
+            </p>
+            <div className="space-y-1">
+              {formAlerts.map((al, idx) => (
+                <p
+                  key={`${al.formId}-${al.kind}-${idx}`}
+                  className={`text-[11px] font-medium ${
+                    al.severity === 'overdue'
+                      ? 'text-rose-700 dark:text-rose-300 font-bold'
+                      : al.severity === 'urgent'
+                        ? 'text-amber-800 dark:text-amber-200 font-semibold'
+                        : 'text-slate-700 dark:text-slate-300'
+                  }`}
+                >
+                  • {al.message}
+                </p>
+              ))}
+            </div>
+          </div>
+        )}
+
         <form onSubmit={handleAddForm} className="grid grid-cols-1 sm:grid-cols-12 gap-2">
           <input
             value={formExamName}
@@ -1962,25 +2265,46 @@ export const ExamsView: React.FC<{
             value={formLastDate}
             onChange={(e) => setFormLastDate(e.target.value)}
             aria-label="Form last date"
+            title="Application Last Date"
             className="sm:col-span-2 px-2.5 py-1.5 text-xs font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-white"
+          />
+          <input
+            type="date"
+            value={formExamDate}
+            onChange={(e) => setFormExamDate(e.target.value)}
+            aria-label="Expected exam date"
+            title="Exam Date (for City Intimation & Admit Card alerts)"
+            className="sm:col-span-2 px-2.5 py-1.5 text-xs font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-white"
+          />
+          <input
+            type="number"
+            min={1}
+            max={60}
+            value={formLeadDays}
+            onChange={(e) => setFormLeadDays(Number(e.target.value))}
+            aria-label="Alert lead days"
+            title="Alert lead days before deadline/exam"
+            placeholder="Lead d"
+            className="sm:col-span-1 px-2 py-1.5 text-xs font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-white"
           />
           <input
             value={formRollNumber}
             onChange={(e) => setFormRollNumber(e.target.value)}
-            placeholder="Roll No. (optional)"
-            className="sm:col-span-2 px-2.5 py-1.5 text-xs font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-white"
+            placeholder="Roll No."
+            className="sm:col-span-3 px-2.5 py-1.5 text-xs font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-white"
           />
           <input
             value={formPortalUrl}
             onChange={(e) => setFormPortalUrl(e.target.value)}
-            placeholder="Official Portal URL"
-            className="sm:col-span-2 px-2.5 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-white"
+            placeholder="Official Portal URL (https://ssc.gov.in)"
+            className="sm:col-span-9 px-2.5 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-white"
           />
           <button
             type="submit"
-            className="sm:col-span-2 btn-accent px-3 py-1.5 text-xs font-semibold rounded-lg cursor-pointer"
+            disabled={formBusy}
+            className="sm:col-span-3 btn-accent px-3 py-1.5 text-xs font-semibold rounded-lg cursor-pointer disabled:opacity-60"
           >
-            + Track Form
+            {formBusy ? 'Saving…' : '+ Track Form'}
           </button>
         </form>
 
@@ -2003,6 +2327,11 @@ export const ExamsView: React.FC<{
                       <span className="text-xs font-mono text-slate-500">
                         Last Date: {f.lastDate}
                       </span>
+                      {f.examDate && (
+                        <span className="text-xs font-mono text-indigo-600 dark:text-indigo-400">
+                          Exam: {f.examDate}
+                        </span>
+                      )}
                       {f.rollNumber && (
                         <span className="text-xs font-mono accent-text">
                           Roll: {f.rollNumber}
@@ -2015,6 +2344,7 @@ export const ExamsView: React.FC<{
                       [
                         ['applied', 'Applied'],
                         ['feePaid', 'Fee Paid'],
+                        ['cityIntimationReady', 'City Slip'],
                         ['admitCardReady', 'Admit Card'],
                       ] as const
                     ).map(([key, label]) => (
@@ -2411,9 +2741,10 @@ export const ExamsView: React.FC<{
                 </button>
                 <button
                   type="submit"
-                  className="btn-accent px-4 py-2 text-sm font-semibold rounded-lg"
+                  disabled={modalBusy}
+                  className="btn-accent px-4 py-2 text-sm font-semibold rounded-lg disabled:opacity-60 cursor-pointer"
                 >
-                  Save
+                  {modalBusy ? 'Saving…' : 'Save'}
                 </button>
               </div>
             </form>

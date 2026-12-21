@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   BookOpen,
   CalendarPlus,
@@ -6,9 +6,13 @@ import {
   CheckCircle2,
   ExternalLink,
   FileText,
+  Plus,
   Printer,
   Search,
   Sparkles,
+  Target,
+  Trash2,
+  X,
 } from 'lucide-react';
 import {
   ALL_PYQ_SHIFTS,
@@ -20,6 +24,7 @@ import {
   PYQ_SHIFTS_BY_PART,
   PyqPartId,
   PyqShiftItem,
+  spotUntouchedHighYieldPyqs,
   TESTBOOK_DIRECTORY,
   TESTBOOK_SECTION_GUIDE,
   TESTBOOK_YEAR_PRIORITY,
@@ -53,6 +58,26 @@ export const PyqTrackerView: React.FC<PyqTrackerViewProps> = ({
   const [showAllRows, setShowAllRows] = useState(false);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
+  const scheduleLockRef = useRef(false);
+
+  // Add Missing Date / Custom Shift state
+  const [showAddCustom, setShowAddCustom] = useState(false);
+  const [customExam, setCustomExam] = useState('');
+  const [customDateLabel, setCustomDateLabel] = useState('');
+  const [customShiftLabel, setCustomShiftLabel] = useState('Shift 1');
+  const [customYear, setCustomYear] = useState('2026');
+
+  // Flexible Mix / Date Scheduler modal state
+  const [mixShift, setMixShift] = useState<PyqShiftItem | null>(null);
+  const [mixSections, setMixSections] = useState<{ english: boolean; reasoning: boolean; ga: boolean }>({
+    english: true,
+    reasoning: true,
+    ga: true,
+  });
+  const [mixMode, setMixMode] = useState<'combined' | 'separate'>('combined');
+  const [mixTargetDate, setMixTargetDate] = useState(selectedDate);
+  const [mixStartTime, setMixStartTime] = useState('');
+  const [mixBusy, setMixBusy] = useState(false);
 
   const progressMap = extras.pyqProgress || {};
   const pystMap = extras.pyqPystProgress || {};
@@ -60,10 +85,10 @@ export const PyqTrackerView: React.FC<PyqTrackerViewProps> = ({
   const pyctMap = extras.pyqPyctProgress || {};
   const matrixMap = extras.pyqMatrixProgress || {};
   const weeklyLogs: PyqWeeklyLogEntry[] = useMemo(() => {
-    const existing = extras.pyqWeeklyLogs || [];
+    const existing = Array.isArray(extras.pyqWeeklyLogs) ? extras.pyqWeeklyLogs : [];
     return Array.from({ length: 8 }, (_, idx) => {
       const week = idx + 1;
-      const found = existing.find((r) => r.week === week);
+      const found = existing.find((r) => r && r.week === week);
       return (
         found || {
           week,
@@ -82,10 +107,23 @@ export const PyqTrackerView: React.FC<PyqTrackerViewProps> = ({
     [progressMap, pyctMap, pystMap]
   );
 
+  const customShifts = useMemo(
+    () => (Array.isArray(extras.customPyqShifts) ? extras.customPyqShifts : []),
+    [extras.customPyqShifts]
+  );
+
+  const highYieldSpots = useMemo(
+    () => spotUntouchedHighYieldPyqs([...customShifts, ...ALL_PYQ_SHIFTS], progressMap, 6),
+    [customShifts, progressMap]
+  );
+
   const partShifts = useMemo(() => {
     if (activeTab === 'part5' || activeTab === 'guide') return [];
-    return PYQ_SHIFTS_BY_PART[activeTab] || [];
-  }, [activeTab]);
+    const customForPart: PyqShiftItem[] = customShifts
+      .filter((c) => c.part === activeTab)
+      .map((c) => ({ ...c }));
+    return [...customForPart, ...(PYQ_SHIFTS_BY_PART[activeTab] || [])];
+  }, [activeTab, customShifts]);
 
   const availableYears = useMemo(() => {
     const yrs = new Set<string>();
@@ -109,7 +147,7 @@ export const PyqTrackerView: React.FC<PyqTrackerViewProps> = ({
     });
   }, [partShifts, yearFilter, statusFilter, searchQuery, progressMap]);
 
-  const visibleShifts = showAllRows ? filteredShifts : filteredShifts.slice(0, 45);
+  const visibleShifts = showAllRows ? filteredShifts : filteredShifts.slice(0, 100);
 
   const notify = (msg: string) => {
     setToastMsg(msg);
@@ -160,13 +198,53 @@ export const PyqTrackerView: React.FC<PyqTrackerViewProps> = ({
     });
   };
 
+  const handleAddCustomShift = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (activeTab === 'part5' || activeTab === 'guide') return;
+    if (!customDateLabel.trim()) return;
+    const defaultExam =
+      activeTab === 'steno'
+        ? 'SSC Steno Grade C & D'
+        : activeTab === 'cgl'
+          ? 'SSC CGL Tier-1'
+          : activeTab === 'chsl'
+            ? 'SSC CHSL Tier-1'
+            : 'Custom Exam Test';
+    const newItem = {
+      id: `custom-${activeTab}-${Date.now()}`,
+      part: activeTab,
+      year: customYear.trim() || '2026',
+      exam: customExam.trim() || defaultExam,
+      examDate: customDateLabel.trim(),
+      shift: customShiftLabel.trim() || 'Shift 1',
+      fullLabel: activeTab === 'steno' ? 'Full CBT (200Q)' : 'All 3 Sections',
+    };
+    await onUpdateExtras({
+      customPyqShifts: [newItem, ...customShifts],
+    });
+    setCustomDateLabel('');
+    setCustomExam('');
+    setShowAddCustom(false);
+    notify(`Added "${newItem.examDate} · ${newItem.shift}" to your checklist.`);
+  };
+
+  const handleDeleteCustomShift = async (shiftId: string) => {
+    await onUpdateExtras({
+      customPyqShifts: customShifts.filter((c) => c.id !== shiftId),
+    });
+  };
+
   const handleScheduleShift = async (
     shift: PyqShiftItem,
-    section: 'full' | 'english' | 'reasoning' | 'ga'
+    section: 'full' | 'english' | 'reasoning' | 'ga',
+    options?: { targetDate?: string; preferredStart?: string }
   ) => {
+    if (scheduleLockRef.current) return;
     const key = `${shift.id}-${section}`;
+    scheduleLockRef.current = true;
     setBusyId(key);
     try {
+      const targetDate = options?.targetDate || selectedDate;
       const secLabel =
         section === 'full'
           ? shift.fullLabel
@@ -174,7 +252,7 @@ export const PyqTrackerView: React.FC<PyqTrackerViewProps> = ({
             ? 'English PYQ'
             : section === 'reasoning'
               ? 'Reasoning PYQ'
-              : 'GA PYQ';
+              : 'GK / GA PYQ';
       const subject =
         section === 'english'
           ? 'English'
@@ -184,14 +262,15 @@ export const PyqTrackerView: React.FC<PyqTrackerViewProps> = ({
               ? 'GK & GS'
               : 'PYQ Mock CBT';
       const durationMins = section === 'full' ? 120 : section === 'english' ? 60 : 35;
-      const startTime = section === 'full' ? '13:45' : '16:00';
-      const endMins =
-        (section === 'full' ? 13 * 60 + 45 : 16 * 60) + durationMins;
-      const endTime = `${String(Math.floor(endMins / 60)).padStart(2, '0')}:${String(endMins % 60).padStart(2, '0')}`;
+      const baseTime = options?.preferredStart || (section === 'full' ? '13:45' : '16:00');
+      const [hStr, mStr] = baseTime.split(':');
+      const startTotalMins = (Number(hStr) || 16) * 60 + (Number(mStr) || 0);
+      const endTotalMins = Math.min(23 * 60 + 45, startTotalMins + durationMins);
+      const endTime = `${String(Math.floor(endTotalMins / 60)).padStart(2, '0')}:${String(endTotalMins % 60).padStart(2, '0')}`;
 
       await onScheduleTask({
-        date: selectedDate,
-        startTime,
+        date: targetDate,
+        startTime: baseTime,
         endTime,
         autoSlot: true,
         subject,
@@ -207,16 +286,124 @@ export const PyqTrackerView: React.FC<PyqTrackerViewProps> = ({
         },
       });
       notify(
-        `Added ${shift.examDate} ${shift.shift} (${secLabel}) to ${selectedDate}. Complete it in Today to auto-tick here!`
+        `Scheduled ${shift.examDate} ${shift.shift} (${secLabel}) on ${targetDate}. Complete it in Today to auto-tick!`
       );
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Unable to schedule PYQ test.');
     } finally {
+      scheduleLockRef.current = false;
       setBusyId(null);
     }
   };
 
+  const openMixScheduler = (shift: PyqShiftItem) => {
+    setMixShift(shift);
+    setMixSections({ english: true, reasoning: true, ga: true });
+    setMixMode('combined');
+    setMixTargetDate(selectedDate);
+    setMixStartTime('');
+  };
+
+  const handleConfirmMixSchedule = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!mixShift || scheduleLockRef.current) return;
+    const chosen: ('english' | 'reasoning' | 'ga')[] = [];
+    if (mixSections.english) chosen.push('english');
+    if (mixSections.reasoning) chosen.push('reasoning');
+    if (mixSections.ga) chosen.push('ga');
+    if (chosen.length === 0) {
+      notify('Select at least one section (English, Reasoning, or GK / GA).');
+      return;
+    }
+
+    scheduleLockRef.current = true;
+    setMixBusy(true);
+    try {
+      const targetDate = mixTargetDate || selectedDate;
+      const baseStart = mixStartTime || (chosen.length === 3 ? '13:45' : '16:00');
+      const [h0, m0] = baseStart.split(':');
+      let cursorMins = (Number(h0) || 16) * 60 + (Number(m0) || 0);
+
+      if (mixMode === 'separate' && chosen.length > 1) {
+        for (const sec of chosen) {
+          const secLabel =
+            sec === 'english' ? 'English PYQ' : sec === 'reasoning' ? 'Reasoning PYQ' : 'GK / GA PYQ';
+          const subject = sec === 'english' ? 'English' : sec === 'reasoning' ? 'Reasoning' : 'GK & GS';
+          const dur = sec === 'english' ? 60 : 35;
+          const st = `${String(Math.floor(cursorMins / 60)).padStart(2, '0')}:${String(cursorMins % 60).padStart(2, '0')}`;
+          const endM = Math.min(23 * 60 + 45, cursorMins + dur);
+          const et = `${String(Math.floor(endM / 60)).padStart(2, '0')}:${String(endM % 60).padStart(2, '0')}`;
+          await onScheduleTask({
+            date: targetDate,
+            startTime: st,
+            endTime: et,
+            autoSlot: true,
+            subject,
+            taskName: `${mixShift.exam} · ${mixShift.examDate} ${mixShift.shift} (${secLabel})`,
+            priority: 'Q1',
+            status: 'Pending',
+            notes: 'Scheduled separately from PYQ Tracker — marking Completed auto-ticks this section.',
+            linkedTracker: {
+              kind: 'pyq-shift',
+              id: mixShift.id,
+              section: sec,
+              label: `${mixShift.examDate} ${mixShift.shift} (${secLabel})`,
+            },
+          });
+          cursorMins = Math.min(23 * 60, endM + 10);
+        }
+        notify(`Scheduled ${chosen.length} separate section tests for ${mixShift.examDate} ${mixShift.shift} on ${targetDate}.`);
+      } else {
+        const isAll = chosen.length === 3;
+        const shortNames = chosen.map((s) => (s === 'english' ? 'Eng' : s === 'reasoning' ? 'Reas' : 'GK'));
+        const secLabel = isAll ? mixShift.fullLabel : `${shortNames.join(' + ')} Mix`;
+        const subject =
+          isAll
+            ? 'PYQ Mock CBT'
+            : chosen.length === 1
+              ? chosen[0] === 'english'
+                ? 'English'
+                : chosen[0] === 'reasoning'
+                  ? 'Reasoning'
+                  : 'GK & GS'
+              : 'PYQ Mock CBT';
+        const dur = isAll
+          ? 120
+          : chosen.reduce((sum, s) => sum + (s === 'english' ? 55 : s === 'reasoning' ? 35 : 20), 0);
+        const endM = Math.min(23 * 60 + 45, cursorMins + dur);
+        const et = `${String(Math.floor(endM / 60)).padStart(2, '0')}:${String(endM % 60).padStart(2, '0')}`;
+        await onScheduleTask({
+          date: targetDate,
+          startTime: baseStart,
+          endTime: et,
+          autoSlot: true,
+          subject,
+          taskName: `${mixShift.exam} · ${mixShift.examDate} ${mixShift.shift} (${secLabel})`,
+          priority: 'Q1',
+          status: 'Pending',
+          notes: 'Scheduled from PYQ Tracker — marking Completed auto-ticks all chosen sections.',
+          linkedTracker: {
+            kind: 'pyq-shift',
+            id: mixShift.id,
+            section: isAll ? 'full' : chosen[0],
+            sections: chosen,
+            label: `${mixShift.examDate} ${mixShift.shift} (${secLabel})`,
+          },
+        });
+        notify(`Scheduled ${mixShift.examDate} ${mixShift.shift} (${secLabel}) on ${targetDate}.`);
+      }
+      setMixShift(null);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Unable to schedule custom test.');
+    } finally {
+      scheduleLockRef.current = false;
+      setMixBusy(false);
+    }
+  };
+
   const handleSchedulePyct = async (id: string, subject: string, title: string) => {
+    if (scheduleLockRef.current) return;
+    scheduleLockRef.current = true;
     setBusyId(id);
     try {
       await onScheduleTask({
@@ -239,6 +426,7 @@ export const PyqTrackerView: React.FC<PyqTrackerViewProps> = ({
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Could not schedule chapter test.');
     } finally {
+      scheduleLockRef.current = false;
       setBusyId(null);
     }
   };
@@ -248,7 +436,9 @@ export const PyqTrackerView: React.FC<PyqTrackerViewProps> = ({
     batch: string,
     sectionName: string
   ) => {
+    if (scheduleLockRef.current) return;
     const key = `${secId}:${batch}`;
+    scheduleLockRef.current = true;
     setBusyId(key);
     try {
       const subject = secId === 'english' ? 'English' : secId === 'reasoning' ? 'Reasoning' : 'GK & GS';
@@ -272,6 +462,7 @@ export const PyqTrackerView: React.FC<PyqTrackerViewProps> = ({
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Could not schedule PYST batch.');
     } finally {
+      scheduleLockRef.current = false;
       setBusyId(null);
     }
   };
@@ -377,6 +568,75 @@ export const PyqTrackerView: React.FC<PyqTrackerViewProps> = ({
         </div>
       </div>
 
+      {/* PYQ Untouched High-Yield Spotter */}
+      {highYieldSpots.length > 0 && (
+        <section className="no-print surface-card rounded-2xl border border-amber-200/80 dark:border-amber-900/60 bg-amber-50/40 dark:bg-amber-950/15 p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
+                <Target className="w-4 h-4 text-amber-600 dark:text-amber-400" />
+                <span>Untouched High-Yield PYQ Spotter</span>
+              </h2>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                Top {highYieldSpots.length} pending or partial SSC shifts prioritized for maximum score ROI (2016–2026).
+              </p>
+            </div>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-2.5">
+            {highYieldSpots.map((spot) => {
+              const targetSection =
+                spot.missingSections.length === 3 ? 'full' : spot.missingSections[0];
+              const isBusy = busyId === `${spot.shift.id}-${targetSection}`;
+              return (
+                <div
+                  key={spot.shift.id}
+                  className="rounded-xl bg-white dark:bg-slate-900 border border-slate-200/90 dark:border-slate-800 p-3 flex flex-col justify-between gap-2"
+                >
+                  <div className="min-w-0">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[10px] font-bold uppercase tracking-wider px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-950/70 text-amber-800 dark:text-amber-300 truncate">
+                        {spot.reason}
+                      </span>
+                      <span className="text-[10px] font-mono text-slate-400 shrink-0">
+                        {spot.shift.year}
+                      </span>
+                    </div>
+                    <p className="text-xs font-bold text-slate-900 dark:text-white mt-1.5 truncate">
+                      {spot.shift.exam}
+                    </p>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                      {spot.shift.examDate} · {spot.shift.shift}
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-1.5 pt-1">
+                    <button
+                      type="button"
+                      disabled={isBusy}
+                      onClick={() => handleScheduleShift(spot.shift, targetSection)}
+                      className="flex-1 px-2.5 py-1.5 rounded-lg btn-accent text-[11px] font-semibold inline-flex items-center justify-center gap-1 disabled:opacity-60 cursor-pointer"
+                    >
+                      <CalendarPlus className="w-3 h-3" />
+                      <span>
+                        {targetSection === 'full'
+                          ? 'Schedule Full'
+                          : `Finish ${targetSection === 'english' ? 'Eng' : targetSection === 'reasoning' ? 'Reas' : 'GK'}`}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => openMixScheduler(spot.shift)}
+                      className="px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-[11px] font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+                    >
+                      Mix
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
       <div className="no-print rounded-xl border accent-ring accent-soft-bg px-4 py-2.5 flex items-center gap-2 text-xs">
         <Sparkles className="w-4 h-4 shrink-0" />
         <span>
@@ -478,8 +738,70 @@ export const PyqTrackerView: React.FC<PyqTrackerViewProps> = ({
               <span className="text-[11px] font-mono text-slate-500 ml-1">
                 {filteredShifts.length} shifts
               </span>
+              <button
+                type="button"
+                onClick={() => setShowAddCustom((v) => !v)}
+                className="px-2.5 py-1.5 rounded-lg border border-indigo-200 dark:border-indigo-800 bg-indigo-50/70 dark:bg-indigo-950/30 text-indigo-700 dark:text-indigo-300 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>Add Date</span>
+              </button>
             </div>
           </div>
+
+          {showAddCustom && (
+            <form
+              onSubmit={handleAddCustomShift}
+              className="no-print px-3.5 py-3 border-b border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-950/60 flex flex-wrap items-center gap-2"
+            >
+              <input
+                type="text"
+                required
+                value={customDateLabel}
+                onChange={(e) => setCustomDateLabel(e.target.value)}
+                placeholder="Date (e.g. 16 Sep 2026)"
+                aria-label="Custom test date"
+                className="w-40 px-2.5 py-1.5 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white"
+              />
+              <input
+                type="text"
+                value={customShiftLabel}
+                onChange={(e) => setCustomShiftLabel(e.target.value)}
+                placeholder="Shift (e.g. Shift 1)"
+                aria-label="Custom shift name"
+                className="w-28 px-2.5 py-1.5 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white"
+              />
+              <input
+                type="text"
+                value={customExam}
+                onChange={(e) => setCustomExam(e.target.value)}
+                placeholder="Exam name (optional, e.g. Patna HC)"
+                aria-label="Custom exam name"
+                className="flex-1 min-w-44 px-2.5 py-1.5 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white"
+              />
+              <input
+                type="text"
+                value={customYear}
+                onChange={(e) => setCustomYear(e.target.value)}
+                placeholder="Year"
+                aria-label="Custom exam year"
+                className="w-20 px-2.5 py-1.5 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white"
+              />
+              <button
+                type="submit"
+                className="btn-accent px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer"
+              >
+                Save Date
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowAddCustom(false)}
+                className="px-2 py-1.5 text-xs text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 cursor-pointer"
+              >
+                Cancel
+              </button>
+            </form>
+          )}
 
           {/* Responsive Table */}
           <div className="overflow-x-auto">
@@ -591,26 +913,63 @@ export const PyqTrackerView: React.FC<PyqTrackerViewProps> = ({
                         </td>
 
                         <td className="no-print py-2 px-3 text-right">
-                          <div className="inline-flex items-center gap-1">
+                          <div className="inline-flex flex-wrap justify-end items-center gap-1">
                             <button
                               type="button"
                               disabled={busyId === `${shift.id}-full`}
                               onClick={() => handleScheduleShift(shift, 'full')}
-                              className="px-2 py-1 rounded-md btn-accent text-[11px] font-semibold inline-flex items-center gap-1 whitespace-nowrap cursor-pointer disabled:opacity-50"
-                              title={`Add ${shift.examDate} ${shift.shift} to ${selectedDate}`}
+                              className="px-2 py-1 rounded-md btn-accent text-[10px] font-semibold inline-flex items-center gap-1 whitespace-nowrap cursor-pointer disabled:opacity-50"
+                              title={`Schedule full ${shift.examDate} ${shift.shift} on ${selectedDate}`}
                             >
                               <CalendarPlus className="w-3 h-3" />
-                              <span>+ Today</span>
+                              <span>Full</span>
                             </button>
                             <button
                               type="button"
                               disabled={busyId === `${shift.id}-english`}
                               onClick={() => handleScheduleShift(shift, 'english')}
-                              className="px-1.5 py-1 rounded-md border border-slate-200 dark:border-slate-700 text-[10px] font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-                              title="Schedule English section only"
+                              className="px-1.5 py-1 rounded-md border border-slate-200 dark:border-slate-700 text-[10px] font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer disabled:opacity-50"
+                              title="Schedule English only"
                             >
-                              +Eng
+                              Eng
                             </button>
+                            <button
+                              type="button"
+                              disabled={busyId === `${shift.id}-reasoning`}
+                              onClick={() => handleScheduleShift(shift, 'reasoning')}
+                              className="px-1.5 py-1 rounded-md border border-slate-200 dark:border-slate-700 text-[10px] font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer disabled:opacity-50"
+                              title="Schedule Reasoning only"
+                            >
+                              Reas
+                            </button>
+                            <button
+                              type="button"
+                              disabled={busyId === `${shift.id}-ga`}
+                              onClick={() => handleScheduleShift(shift, 'ga')}
+                              className="px-1.5 py-1 rounded-md border border-slate-200 dark:border-slate-700 text-[10px] font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer disabled:opacity-50"
+                              title="Schedule GK / GA only"
+                            >
+                              GK
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => openMixScheduler(shift)}
+                              className="px-1.5 py-1 rounded-md border border-indigo-200 dark:border-indigo-800 bg-indigo-50/70 dark:bg-indigo-950/30 text-[10px] font-semibold text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100 dark:hover:bg-indigo-950/60 cursor-pointer"
+                              title="Pick custom mix (e.g. Eng+GK) or custom date & time"
+                            >
+                              Mix
+                            </button>
+                            {shift.id.startsWith('custom-') && (
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteCustomShift(shift.id)}
+                                title="Remove custom test date"
+                                aria-label={`Remove ${shift.examDate} ${shift.shift}`}
+                                className="p-1 text-slate-400 hover:text-rose-600 cursor-pointer"
+                              >
+                                <Trash2 className="w-3 h-3" />
+                              </button>
+                            )}
                           </div>
                         </td>
                       </tr>
@@ -621,7 +980,7 @@ export const PyqTrackerView: React.FC<PyqTrackerViewProps> = ({
             </table>
           </div>
 
-          {filteredShifts.length > 45 && !showAllRows && (
+          {filteredShifts.length > 100 && !showAllRows && (
             <div className="no-print p-3 text-center border-t border-slate-100 dark:border-slate-800">
               <button
                 type="button"
@@ -632,6 +991,146 @@ export const PyqTrackerView: React.FC<PyqTrackerViewProps> = ({
               </button>
             </div>
           )}
+        </div>
+      )}
+
+      {/* Custom Mix / Separate / Date Scheduler Modal */}
+      {mixShift && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="pyq-mix-title"
+          className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4 no-print"
+        >
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl max-w-md w-full p-5 space-y-4 shadow-2xl">
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <h3 id="pyq-mix-title" className="text-base font-bold text-slate-900 dark:text-white">
+                  Schedule Test Sections
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  {mixShift.exam} · {mixShift.examDate} · {mixShift.shift}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setMixShift(null)}
+                aria-label="Close scheduler"
+                className="p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleConfirmMixSchedule} className="space-y-3.5">
+              <div className="space-y-1.5">
+                <span className="block text-xs font-semibold text-slate-700 dark:text-slate-300">
+                  Pick Section(s)
+                </span>
+                <div className="grid grid-cols-3 gap-2">
+                  {(
+                    [
+                      { key: 'english', label: 'English (55m)' },
+                      { key: 'reasoning', label: 'Reasoning (35m)' },
+                      { key: 'ga', label: 'GK / GA (20m)' },
+                    ] as const
+                  ).map((item) => {
+                    const active = mixSections[item.key];
+                    return (
+                      <button
+                        key={item.key}
+                        type="button"
+                        onClick={() =>
+                          setMixSections((prev) => ({ ...prev, [item.key]: !prev[item.key] }))
+                        }
+                        className={`px-2 py-2 rounded-lg border text-[11px] font-semibold text-center cursor-pointer transition-colors ${
+                          active
+                            ? 'accent-soft-bg accent-ring'
+                            : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-400'
+                        }`}
+                      >
+                        {item.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <span className="block text-xs font-semibold text-slate-700 dark:text-slate-300">
+                  How to Schedule
+                </span>
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setMixMode('combined')}
+                    className={`px-2.5 py-2 rounded-lg border text-xs font-semibold cursor-pointer ${
+                      mixMode === 'combined'
+                        ? 'accent-soft-bg accent-ring'
+                        : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-400'
+                    }`}
+                  >
+                    Combined Mix (1 Task)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setMixMode('separate')}
+                    className={`px-2.5 py-2 rounded-lg border text-xs font-semibold cursor-pointer ${
+                      mixMode === 'separate'
+                        ? 'accent-soft-bg accent-ring'
+                        : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-400'
+                    }`}
+                  >
+                    Separate Tasks
+                  </button>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2.5">
+                <div>
+                  <label htmlFor="pyq-mix-date" className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    Date
+                  </label>
+                  <input
+                    id="pyq-mix-date"
+                    type="date"
+                    value={mixTargetDate}
+                    onChange={(e) => setMixTargetDate(e.target.value)}
+                    className="w-full px-2.5 py-1.5 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-white"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="pyq-mix-time" className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    Start Time (Auto if blank)
+                  </label>
+                  <input
+                    id="pyq-mix-time"
+                    type="time"
+                    value={mixStartTime}
+                    onChange={(e) => setMixStartTime(e.target.value)}
+                    className="w-full px-2.5 py-1.5 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-white"
+                  />
+                </div>
+              </div>
+
+              <div className="flex justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setMixShift(null)}
+                  className="px-3.5 py-2 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-300 cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={mixBusy || (!mixSections.english && !mixSections.reasoning && !mixSections.ga)}
+                  className="btn-accent px-4 py-2 rounded-lg text-xs font-semibold cursor-pointer disabled:opacity-50"
+                >
+                  {mixBusy ? 'Scheduling…' : 'Schedule Test'}
+                </button>
+              </div>
+            </form>
+          </div>
         </div>
       )}
 

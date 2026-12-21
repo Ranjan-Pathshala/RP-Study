@@ -17,9 +17,16 @@ export class ErrorBoundary extends React.Component<
   }
 
   static getDerivedStateFromError(error: Error): ErrorBoundaryState {
+    const rawMsg = error?.message || '';
+    const isChunkError =
+      /failed to fetch dynamically imported module|loading chunk|importing a module script failed/i.test(
+        rawMsg
+      );
     return {
       hasError: true,
-      message: error?.message || 'An unexpected display error occurred.',
+      message: isChunkError
+        ? 'A new version of Ranjan Pathshala is available. Please reload the page to continue.'
+        : rawMsg || 'An unexpected display error occurred.',
     };
   }
 

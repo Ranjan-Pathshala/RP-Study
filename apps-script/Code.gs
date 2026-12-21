@@ -58,7 +58,14 @@ function doPost(e) {
     var isMutating = method !== 'GET';
     if (isMutating) {
       var lock = LockService.getScriptLock();
-      lock.waitLock(15000);
+      try {
+        lock.waitLock(25000);
+      } catch (lockErr) {
+        return jsonResponse_({
+          status: 503,
+          error: 'Server is busy saving another update. Please wait a second and retry.',
+        });
+      }
       try {
         return jsonResponse_(dispatchRoute_(route, method, query, token, body));
       } finally {
@@ -159,6 +166,22 @@ function upsertJsonRecord_(sheetName, id, obj) {
   } else {
     sheet.appendRow(rowValues);
   }
+  try {
+    sheet.hideSheet();
+  } catch (e) {
+    // ignore if sole visible sheet
+  }
+  try {
+    if (sheetName === SHEET_USERS && obj && obj.id) {
+      syncReadableUserRow_(obj);
+    } else if (sheetName === SHEET_GROUPS && obj && obj.id) {
+      syncReadableGroupRow_(obj);
+    } else if (sheetName === SHEET_MESSAGES && Array.isArray(obj)) {
+      syncReadableMessages_(id, obj);
+    }
+  } catch (e) {
+    // readable mirror errors never block primary save
+  }
 }
 
 function deleteJsonRecord_(sheetName, id) {
@@ -166,6 +189,356 @@ function deleteJsonRecord_(sheetName, id) {
   if (!existing) return;
   var sheet = ensureSheet_(sheetName, ['id', 'updatedAt', 'c0', 'c1', 'c2', 'c3']);
   sheet.deleteRow(existing.rowIndex);
+  try {
+    if (sheetName === SHEET_GROUPS) {
+      replaceReadableRowsByKey_('Study Groups', READABLE_HEADERS_['Study Groups'], 0, id, []);
+    } else if (sheetName === SHEET_MESSAGES) {
+      replaceReadableRowsByKey_('Group Chat', READABLE_HEADERS_['Group Chat'], 0, id, []);
+    }
+  } catch (e) {
+    // non-fatal
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Human-Readable Google Sheets Mirror (Zero Raw JSON in Visible Tabs)
+// ---------------------------------------------------------------------------
+var READABLE_HEADERS_ = {
+  'Accounts': ['User ID', 'Name', 'Email', 'Target Exam', 'Joined Date'],
+  'Daily Tasks': ['User Email', 'Task ID', 'Date', 'Start', 'End', 'Subject', 'Task Name', 'Status', 'Priority', 'Linked Tracker', 'Notes', 'Link'],
+  'Master Routine': ['User Email', 'Day', 'Start', 'End', 'Subject', 'Default Task', 'Priority'],
+  'Mock CBT Logs': ['User Email', 'Date', 'Test Title', 'Test Type', 'Section', 'Exam Pattern', 'English', 'Reasoning', 'GK / GA', 'Total', 'Max Marks', 'Percentile %', 'Wrong', 'Guessed', 'Weak Topics', 'Test Link'],
+  'Skill Practice Logs': ['User Email', 'Date', 'WPM', 'Error %', 'Passage / Drill Type', 'Notes'],
+  'PYQ Checklist': ['User Email', 'Shift ID', 'English', 'Reasoning', 'GK / GA', 'Full CBT', 'Score'],
+  '30-Day GK': ['User Email', 'Day #', 'Done', 'Revised'],
+  'Exams': ['User Email', 'Exam ID', 'Exam Title', 'Exam Date'],
+  'Goals': ['User Email', 'Goal Title', 'Subject', 'Range', 'Per Day', 'Duration (min)', 'Start Date', 'Preferred Time', 'Fit Mode'],
+  'Reflections': ['User Email', 'Date', 'Mood / Score', 'Sleep (hrs)', 'Energy', 'Journal'],
+  'Flashcards': ['User Email', 'Subject', 'Question', 'Answer', 'Next Review', 'Interval (days)'],
+  'Settings': ['User Email', 'Setting', 'Value'],
+  'Steno Attendance': ['User Email', 'Date', 'Status', 'Class Topic / Dictation', 'Updated At'],
+  'Study Groups': ['Group ID', 'Group Name', 'Exam Focus', 'Invite Code', 'Admin', 'Members', 'Pinned Notice', 'Created At'],
+  'Group Chat': ['Group ID', 'Sender', 'Message', 'Sent At'],
+};
+
+function safeCell_(val) {
+  if (val === null || val === undefined) return '';
+  if (typeof val === 'number') return isFinite(val) ? val : 0;
+  if (typeof val === 'boolean') return val ? 'Yes' : 'No';
+  var s = String(val);
+  // Protect free-text cells from spreadsheet formula injection
+  if (/^[=+\-@]/.test(s)) return "'" + s;
+  return s.slice(0, 4000);
+}
+
+function yesNo_(b) {
+  return b ? 'Yes' : 'No';
+}
+
+function ensureReadableSheet_(tabName, headers) {
+  var ss = getSpreadsheet_();
+  var sheet = ss.getSheetByName(tabName);
+  if (!sheet) {
+    sheet = ss.insertSheet(tabName);
+  }
+  if (sheet.getLastRow() === 0) {
+    sheet.getRange(1, 1, 1, headers.length).setValues([headers]);
+    sheet.getRange(1, 1, 1, headers.length)
+      .setFontWeight('bold')
+      .setBackground('#312e81')
+      .setFontColor('#ffffff');
+    sheet.setFrozenRows(1);
+  }
+  return sheet;
+}
+
+function replaceReadableRowsByKey_(tabName, headers, keyColIdx, keyValue, newRows) {
+  var sheet = ensureReadableSheet_(tabName, headers);
+  var keyStr = String(keyValue || '');
+  var lastRow = sheet.getLastRow();
+  var kept = [];
+  if (lastRow >= 2) {
+    var existing = sheet.getRange(2, 1, lastRow - 1, headers.length).getValues();
+    for (var i = 0; i < existing.length; i++) {
+      if (String(existing[i][keyColIdx] || '') !== keyStr) {
+        kept.push(existing[i]);
+      }
+    }
+  }
+  var finalRows = kept.concat(newRows);
+  if (lastRow >= 2) {
+    sheet.getRange(2, 1, lastRow - 1, headers.length).clearContent();
+  }
+  if (finalRows.length > 0) {
+    sheet.getRange(2, 1, finalRows.length, headers.length).setValues(finalRows);
+  }
+}
+
+function userEmailForId_(userId) {
+  var rec = getJsonRecord_(SHEET_USERS, userId);
+  return rec && rec.data && rec.data.email ? String(rec.data.email) : String(userId);
+}
+
+function syncReadableUserRow_(u) {
+  var row = [
+    safeCell_(u.id),
+    safeCell_(u.name),
+    safeCell_(u.email),
+    safeCell_(u.targetExam || ''),
+    safeCell_(u.createdAt ? String(u.createdAt).slice(0, 10) : ''),
+  ];
+  replaceReadableRowsByKey_('Accounts', READABLE_HEADERS_['Accounts'], 0, u.id, [row]);
+}
+
+function syncReadableGroupRow_(g) {
+  var memberNames = Array.isArray(g.members)
+    ? g.members.map(function (m) { return m.name || m.email || ''; }).filter(Boolean).join(', ')
+    : '';
+  var row = [
+    safeCell_(g.id),
+    safeCell_(g.name),
+    safeCell_(g.examFocus || ''),
+    safeCell_(g.inviteCode || ''),
+    safeCell_(g.adminName || ''),
+    safeCell_(memberNames),
+    safeCell_(g.pinnedNotice || ''),
+    safeCell_(g.createdAt ? String(g.createdAt).slice(0, 10) : ''),
+  ];
+  replaceReadableRowsByKey_('Study Groups', READABLE_HEADERS_['Study Groups'], 0, g.id, [row]);
+}
+
+function syncReadableMessages_(groupId, msgs) {
+  var rows = msgs.map(function (m) {
+    return [
+      safeCell_(groupId),
+      safeCell_(m.userName || m.userId || ''),
+      safeCell_(m.text || ''),
+      safeCell_(m.createdAt ? String(m.createdAt).replace('T', ' ').slice(0, 16) : ''),
+    ];
+  });
+  replaceReadableRowsByKey_('Group Chat', READABLE_HEADERS_['Group Chat'], 0, groupId, rows);
+}
+
+function syncReadableWorkspace_(userId, ws) {
+  var email = userEmailForId_(userId);
+  var extras = ws.extras || {};
+
+  // 1. Daily Tasks
+  var taskRows = (ws.tasks || []).map(function (t) {
+    var linkStr = '';
+    if (t.linkedTracker && t.linkedTracker.kind) {
+      var secs = Array.isArray(t.linkedTracker.sections) && t.linkedTracker.sections.length > 0
+        ? t.linkedTracker.sections.join(' + ')
+        : (t.linkedTracker.section || '');
+      linkStr = t.linkedTracker.kind + (secs ? ' (' + secs + ')' : '') + ': ' + (t.linkedTracker.label || t.linkedTracker.id || '');
+    }
+    return [
+      safeCell_(email),
+      safeCell_(t.id || ''),
+      safeCell_(t.date || ''),
+      safeCell_(t.startTime || ''),
+      safeCell_(t.endTime || ''),
+      safeCell_(t.subject || ''),
+      safeCell_(t.taskName || ''),
+      safeCell_(t.status || 'Pending'),
+      safeCell_(t.priority || 'Q2'),
+      safeCell_(linkStr),
+      safeCell_(t.notes || ''),
+      safeCell_(t.refLink || ''),
+    ];
+  });
+  replaceReadableRowsByKey_('Daily Tasks', READABLE_HEADERS_['Daily Tasks'], 0, email, taskRows);
+
+  // 2. Master Routine
+  var slotRows = (ws.masterSlots || []).map(function (s) {
+    return [
+      safeCell_(email),
+      safeCell_(s.dayOfWeek || ''),
+      safeCell_(s.startTime || ''),
+      safeCell_(s.endTime || ''),
+      safeCell_(s.subject || ''),
+      safeCell_(s.defaultTask || ''),
+      safeCell_(s.priority || 'Q2'),
+    ];
+  });
+  replaceReadableRowsByKey_('Master Routine', READABLE_HEADERS_['Master Routine'], 0, email, slotRows);
+
+  // 3. Mock CBT Logs (Full & Sectional)
+  var mockRows = (extras.mockLogs || []).map(function (m) {
+    var isSec = m.testKind === 'sectional';
+    return [
+      safeCell_(email),
+      safeCell_(m.date || ''),
+      safeCell_(m.title || ''),
+      isSec ? 'Sectional' : 'Full CBT',
+      isSec ? safeCell_(m.sectionKey || 'mixed') : 'All',
+      safeCell_(m.templateId || 'ssc-steno'),
+      Number(m.eng) || 0,
+      Number(m.reas) || 0,
+      Number(m.gk) || 0,
+      Number(m.total) || 0,
+      Number(m.sectionMax || m.totalMax || 200),
+      Number(m.percentile) || 0,
+      Number(m.wrongCount) || 0,
+      Number(m.guessedCount) || 0,
+      safeCell_(Array.isArray(m.weakTopics) ? m.weakTopics.join(', ') : ''),
+      safeCell_(m.testUrl || ''),
+    ];
+  });
+  replaceReadableRowsByKey_('Mock CBT Logs', READABLE_HEADERS_['Mock CBT Logs'], 0, email, mockRows);
+
+  // 4. Skill Practice Logs
+  var skillRows = (extras.rpSkillLogs || []).map(function (r) {
+    return [
+      safeCell_(email),
+      safeCell_(r.date || ''),
+      Number(r.wpm) || 0,
+      Number(r.errorPct) || 0,
+      safeCell_(r.passageType || ''),
+      safeCell_(r.notes || ''),
+    ];
+  });
+  replaceReadableRowsByKey_('Skill Practice Logs', READABLE_HEADERS_['Skill Practice Logs'], 0, email, skillRows);
+
+  // 5. PYQ Checklist
+  var pyqMap = extras.pyqProgress || {};
+  var pyqRows = Object.keys(pyqMap).map(function (shiftId) {
+    var p = pyqMap[shiftId] || {};
+    return [
+      safeCell_(email),
+      safeCell_(shiftId),
+      yesNo_(p.english),
+      yesNo_(p.reasoning),
+      yesNo_(p.ga),
+      yesNo_(p.full),
+      safeCell_(p.score || ''),
+    ];
+  });
+  replaceReadableRowsByKey_('PYQ Checklist', READABLE_HEADERS_['PYQ Checklist'], 0, email, pyqRows);
+
+  // 6. 30-Day GK Checklist
+  var gkMap = ws.gkProgress || {};
+  var gkRows = Object.keys(gkMap)
+    .sort(function (a, b) { return Number(a) - Number(b); })
+    .map(function (dayKey) {
+      var g = gkMap[dayKey] || {};
+      return [safeCell_(email), Number(dayKey), yesNo_(g.done), yesNo_(g.revised)];
+    });
+  replaceReadableRowsByKey_('30-Day GK', READABLE_HEADERS_['30-Day GK'], 0, email, gkRows);
+
+  // 7. Exams
+  var examRows = (ws.exams || []).map(function (ex) {
+    return [safeCell_(email), safeCell_(ex.id || ''), safeCell_(ex.title || ''), safeCell_(ex.date || '')];
+  });
+  replaceReadableRowsByKey_('Exams', READABLE_HEADERS_['Exams'], 0, email, examRows);
+
+  // 8. Goals
+  var goalRows = (extras.goalPlans || []).map(function (gp) {
+    return [
+      safeCell_(email),
+      safeCell_(gp.title || ''),
+      safeCell_(gp.subject || ''),
+      safeCell_(String(gp.startNum || 1) + ' to ' + String(gp.endNum || 1)),
+      Number(gp.perDay) || 0,
+      Number(gp.durationMins) || 0,
+      safeCell_(gp.startDate || ''),
+      safeCell_(gp.preferredStart || ''),
+      safeCell_(gp.fitMode || 'existing-slot'),
+    ];
+  });
+  replaceReadableRowsByKey_('Goals', READABLE_HEADERS_['Goals'], 0, email, goalRows);
+
+  // 9. Reflections
+  var reflRows = (ws.reflections || []).map(function (rf) {
+    return [
+      safeCell_(email),
+      safeCell_(rf.date || ''),
+      safeCell_(rf.score || ''),
+      rf.sleepHours !== undefined ? Number(rf.sleepHours) : '',
+      safeCell_(rf.energy || ''),
+      safeCell_(rf.journal || ''),
+    ];
+  });
+  replaceReadableRowsByKey_('Reflections', READABLE_HEADERS_['Reflections'], 0, email, reflRows);
+
+  // 10. Flashcards
+  var cardRows = (ws.flashcards || []).map(function (c) {
+    return [
+      safeCell_(email),
+      safeCell_(c.subject || 'General'),
+      safeCell_(c.question || ''),
+      safeCell_(c.answer || ''),
+      safeCell_(c.nextReviewDate || ''),
+      c.intervalDays !== undefined ? Number(c.intervalDays) : '',
+    ];
+  });
+  replaceReadableRowsByKey_('Flashcards', READABLE_HEADERS_['Flashcards'], 0, email, cardRows);
+
+  // 11. Settings (Plain Key-Value Rows)
+  var settingRows = [
+    [safeCell_(email), 'Active Routine Case', safeCell_(ws.activePresetId || '')],
+    [safeCell_(email), 'Pinned Exam Title', safeCell_(ws.pinnedExamTitle || '')],
+    [safeCell_(email), 'Mock Exam Pattern', safeCell_(extras.mockTemplateId || 'ssc-steno')],
+    [safeCell_(email), 'Auto-Carry Unfinished Tasks', yesNo_(extras.autoCarryOverdue !== false)],
+    [safeCell_(email), 'Show Steno Tools', yesNo_(extras.showStenoTools !== false)],
+    [safeCell_(email), 'Chronotype', safeCell_(extras.chronotype || 'early-bird')],
+    [safeCell_(email), 'Frozen Streak Dates', safeCell_((extras.frozenDates || []).join(', '))],
+    [safeCell_(email), 'Custom Drive Link', safeCell_(extras.customDriveUrl || '')],
+    [safeCell_(email), 'Shared Routine Code', safeCell_(extras.sharedRoutineCode || '')],
+  ];
+  replaceReadableRowsByKey_('Settings', READABLE_HEADERS_['Settings'], 0, email, settingRows);
+
+  // 12. Offline Stenography Class Attendance (08:00-11:00 AM Mon-Fri)
+  var attRows = (extras.stenoAttendance || []).map(function (a) {
+    return [
+      safeCell_(email),
+      safeCell_(a.date || ''),
+      a.status === 'missed' ? 'Missed' : 'Attended',
+      safeCell_(a.topic || ''),
+      safeCell_(a.updatedAt || ''),
+    ];
+  });
+  replaceReadableRowsByKey_('Steno Attendance', READABLE_HEADERS_['Steno Attendance'], 0, email, attRows);
+}
+
+/**
+ * Run this once from the Apps Script editor (Run -> syncAllReadableSheets)
+ * to convert all existing data into clean, human-readable Google Sheet tabs
+ * and hide internal technical sync tabs.
+ */
+function syncAllReadableSheets() {
+  var ss = getSpreadsheet_();
+  var users = readAllJsonRows_(SHEET_USERS);
+  for (var i = 0; i < users.length; i++) {
+    syncReadableUserRow_(users[i].data);
+  }
+  var workspaces = readAllJsonRows_(SHEET_WORKSPACES);
+  for (var w = 0; w < workspaces.length; w++) {
+    syncReadableWorkspace_(workspaces[w].id, workspaces[w].data || emptyWorkspace_());
+  }
+  var groups = readAllJsonRows_(SHEET_GROUPS);
+  for (var g = 0; g < groups.length; g++) {
+    syncReadableGroupRow_(groups[g].data);
+  }
+  var messages = readAllJsonRows_(SHEET_MESSAGES);
+  for (var m = 0; m < messages.length; m++) {
+    if (Array.isArray(messages[m].data)) {
+      syncReadableMessages_(messages[m].id, messages[m].data);
+    }
+  }
+  // Hide raw JSON backend tabs so only readable tabs remain visible
+  var internalTabs = [SHEET_USERS, SHEET_WORKSPACES, SHEET_GROUPS, SHEET_MESSAGES, SHEET_SHARES, SHEET_RESETS, SHEET_RATES];
+  for (var t = 0; t < internalTabs.length; t++) {
+    var sh = ss.getSheetByName(internalTabs[t]);
+    if (sh) {
+      try {
+        sh.hideSheet();
+      } catch (e) {
+        // ignore if last visible sheet
+      }
+    }
+  }
+  return 'Synced ' + users.length + ' user(s), ' + workspaces.length + ' workspace(s), and ' + groups.length + ' group(s) into readable tabs.';
 }
 
 // ---------------------------------------------------------------------------
@@ -305,7 +678,13 @@ function parseQuery_(qs) {
   var pairs = qs.split('&');
   for (var i = 0; i < pairs.length; i++) {
     var kv = pairs[i].split('=');
-    if (kv[0]) out[decodeURIComponent(kv[0])] = decodeURIComponent(kv[1] || '');
+    if (kv[0]) {
+      try {
+        out[decodeURIComponent(kv[0])] = decodeURIComponent(kv[1] || '');
+      } catch (e) {
+        // Ignore malformed percent-encoding in query string
+      }
+    }
   }
   return out;
 }
@@ -431,7 +810,13 @@ function defaultExtras_() {
     pyqPystAccuracy: {},
     pyqPyctProgress: {},
     pyqMatrixProgress: {},
-    pyqWeeklyLogs: {},
+    pyqWeeklyLogs: [],
+    customPyqShifts: [],
+    autoCarryOverdue: true,
+    stenoAttendance: [],
+    preferredExamShift: 'morning',
+    examShiftStart: '09:00',
+    examShiftEnd: '11:00',
     dailyStartTimes: {},
     weeklySubjectTargets: {},
   };
@@ -458,6 +843,17 @@ function getWorkspace_(userId) {
   if (!rec || !rec.data) return emptyWorkspace_();
   var ws = rec.data;
   ws.extras = Object.assign(defaultExtras_(), ws.extras || {});
+  var arrayExtraKeys = [
+    'frozenDates', 'mockLogs', 'rpSkillLogs', 'reasoningSinks', 'wrongSnippets',
+    'essays', 'editorials', 'translations', 'formattingAudits', 'judgments',
+    'examForms', 'pitmanDrills', 'essayQuotes', 'holidayDates', 'passageTracker',
+    'legalPhrasebook', 'syllabusCustomTopics', 'goalPlans', 'customCases',
+    'pyqWeeklyLogs', 'customPyqShifts', 'stenoAttendance'
+  ];
+  for (var ai = 0; ai < arrayExtraKeys.length; ai++) {
+    var ak = arrayExtraKeys[ai];
+    if (!Array.isArray(ws.extras[ak])) ws.extras[ak] = [];
+  }
   if (!Array.isArray(ws.tasks)) ws.tasks = [];
   if (!Array.isArray(ws.masterSlots)) ws.masterSlots = [];
   if (!Array.isArray(ws.reflections)) ws.reflections = [];
@@ -470,6 +866,11 @@ function getWorkspace_(userId) {
 
 function saveWorkspace_(userId, ws) {
   upsertJsonRecord_(SHEET_WORKSPACES, userId, ws);
+  try {
+    syncReadableWorkspace_(userId, ws);
+  } catch (e) {
+    // non-fatal mirror error
+  }
 }
 
 function publicUser_(u) {
@@ -528,8 +929,18 @@ function dispatchRoute_(route, method, query, token, body) {
       passwordHash: hashPassword_(password),
       createdAt: new Date().toISOString(),
     };
+    var initWs = emptyWorkspace_();
+    var examLower = targetExam.toLowerCase();
+    initWs.extras.mockTemplateId = examLower.indexOf('bank') >= 0
+      ? 'banking-pre'
+      : examLower.indexOf('upsc') >= 0 || examLower.indexOf('pcs') >= 0
+        ? 'upsc-gs'
+        : examLower.indexOf('cgl') >= 0 || examLower.indexOf('chsl') >= 0
+          ? 'ssc-cgl'
+          : 'ssc-steno';
+    initWs.extras.showStenoTools = /(steno|shorthand|ahc|dhc|spa|court|judiciary|\bps\b)/.test(examLower);
     upsertJsonRecord_(SHEET_USERS, user.id, user);
-    saveWorkspace_(user.id, emptyWorkspace_());
+    saveWorkspace_(user.id, initWs);
     return { status: 201, token: signSessionToken_(user.id), user: publicUser_(user) };
   }
 
@@ -647,7 +1058,9 @@ function handleWorkspaceRoutes_(route, method, query, user, body) {
       'sharedRoutineCode', 'goalPlans', 'customCases',
       'uiTheme', 'uiAccent', 'uiLang', 'uiAlarms', 'uiEyeBreak',
       'pyqProgress', 'pyqPystProgress', 'pyqPystAccuracy', 'pyqPyctProgress',
-      'pyqMatrixProgress', 'pyqWeeklyLogs', 'dailyStartTimes', 'weeklySubjectTargets'
+      'pyqMatrixProgress', 'pyqWeeklyLogs', 'customPyqShifts', 'autoCarryOverdue',
+      'stenoAttendance', 'preferredExamShift', 'examShiftStart', 'examShiftEnd',
+      'dailyStartTimes', 'weeklySubjectTargets'
     ];
     var validAccents = ['indigo', 'emerald', 'cobalt', 'amber', 'rose', 'violet'];
     for (var i = 0; i < allowed.length; i++) {
@@ -661,8 +1074,29 @@ function handleWorkspaceRoutes_(route, method, query, user, body) {
           ws.extras[k] = validAccents.indexOf(String(patch[k])) >= 0 ? String(patch[k]) : 'indigo';
         } else if (k === 'uiLang') {
           ws.extras[k] = patch[k] === 'hi' ? 'hi' : 'en';
-        } else if (k === 'uiAlarms' || k === 'uiEyeBreak') {
+        } else if (k === 'uiAlarms' || k === 'uiEyeBreak' || k === 'autoCarryOverdue') {
           ws.extras[k] = Boolean(patch[k]);
+        } else if (k === 'pyqWeeklyLogs' || k === 'customPyqShifts' || k === 'stenoAttendance') {
+          ws.extras[k] = Array.isArray(patch[k]) ? patch[k] : [];
+        } else if (k === 'preferredExamShift') {
+          ws.extras[k] = (patch[k] === 'afternoon' || patch[k] === 'evening' || patch[k] === 'custom')
+            ? patch[k]
+            : 'morning';
+        } else if (k === 'examShiftStart' || k === 'examShiftEnd') {
+          var tStr = String(patch[k] || '').trim();
+          ws.extras[k] = /^\d{2}:\d{2}$/.test(tStr)
+            ? tStr
+            : (k === 'examShiftStart' ? '09:00' : '11:00');
+        } else if (k === 'mockLogs' && Array.isArray(patch[k])) {
+          ws.extras[k] = patch[k].slice(0, 500).map(function (m) {
+            if (!m || typeof m !== 'object') return m;
+            return Object.assign({}, m, { testUrl: m.testUrl ? sanitizeUrl_(m.testUrl) : '' });
+          });
+        } else if (k === 'examForms' && Array.isArray(patch[k])) {
+          ws.extras[k] = patch[k].slice(0, 100).map(function (f) {
+            if (!f || typeof f !== 'object') return f;
+            return Object.assign({}, f, { portalUrl: f.portalUrl ? sanitizeUrl_(f.portalUrl) : '' });
+          });
         } else {
           ws.extras[k] = patch[k];
         }
@@ -708,6 +1142,16 @@ function handleWorkspaceRoutes_(route, method, query, user, body) {
     var rawLink = body.linkedTracker;
     var validKinds = ['pyq-shift', 'pyq-pyct', 'pyq-pyst', 'gk-day', 'syllabus'];
     var validSections = ['english', 'reasoning', 'ga', 'full'];
+    var validMultiSections = ['english', 'reasoning', 'ga'];
+    var safeSections = [];
+    if (rawLink && Array.isArray(rawLink.sections)) {
+      for (var si = 0; si < rawLink.sections.length; si++) {
+        var secVal = String(rawLink.sections[si] || '').trim();
+        if (validMultiSections.indexOf(secVal) >= 0 && safeSections.indexOf(secVal) < 0) {
+          safeSections.push(secVal);
+        }
+      }
+    }
     var safeLinked =
       rawLink &&
       typeof rawLink === 'object' &&
@@ -717,6 +1161,7 @@ function handleWorkspaceRoutes_(route, method, query, user, body) {
             kind: String(rawLink.kind),
             id: String(rawLink.id).trim().slice(0, 100),
             section: validSections.indexOf(String(rawLink.section)) >= 0 ? String(rawLink.section) : undefined,
+            sections: safeSections.length > 0 ? safeSections : undefined,
             label: rawLink.label ? String(rawLink.label).trim().slice(0, 120) : undefined,
           }
         : undefined;
@@ -739,15 +1184,26 @@ function handleWorkspaceRoutes_(route, method, query, user, body) {
   }
 
   if (route === '/api/tasks/carry-unfinished' && method === 'POST') {
-    var srcD = validDate_(body.sourceDate);
+    var includeAllPrev = Boolean(body.includeAllPrevious);
+    var srcD = includeAllPrev ? '' : validDate_(body.sourceDate);
     var tgtD = validDate_(body.targetDate);
     var prefSt = body.preferredStart ? cleanTime_(body.preferredStart) : '';
-    var unfinished = ws.tasks.filter(function (t) {
-      return t.date === srcD && t.status !== 'Completed';
-    });
+    var unfinished = ws.tasks
+      .filter(function (t) {
+        if (t.status === 'Completed') return false;
+        if (includeAllPrev) {
+          return /^\d{4}-\d{2}-\d{2}$/.test(String(t.date || '')) && t.date < tgtD;
+        }
+        return t.date === srcD;
+      })
+      .sort(function (a, b) {
+        return String(a.date).localeCompare(String(b.date)) || (timeToMins_(a.startTime) - timeToMins_(b.startTime));
+      });
     var movedN = 0;
+    var fromMap = {};
     for (var ci = 0; ci < unfinished.length; ci++) {
       var ut = unfinished[ci];
+      var origD = ut.date;
       var durC = Math.max(15, timeToMins_(ut.endTime) - timeToMins_(ut.startTime));
       var occC = ws.tasks.filter(function (t) { return t.date === tgtD && t.id !== ut.id; });
       var freeC = findNextFreeSlot_(occC, durC, prefSt || ut.startTime);
@@ -755,18 +1211,25 @@ function handleWorkspaceRoutes_(route, method, query, user, body) {
         ut.date = tgtD;
         ut.startTime = freeC.startTime;
         ut.endTime = freeC.endTime;
-        ut.status = 'Pending';
+        var noteStr = String(ut.notes || '');
+        if (noteStr.indexOf('[Carried from') === -1) {
+          var tagStr = '[Carried from ' + origD + ']';
+          ut.notes = noteStr ? (noteStr + ' · ' + tagStr) : tagStr;
+        }
+        fromMap[origD] = true;
         movedN++;
       }
     }
-    saveWorkspace_(user.id, ws);
+    var fromList = Object.keys(fromMap).sort();
+    if (movedN > 0) saveWorkspace_(user.id, ws);
     return {
       status: 200,
       movedCount: movedN,
+      fromDates: fromList,
       targetDate: tgtD,
       summary: movedN === 0
-        ? 'No unfinished tasks found on ' + srcD + '.'
-        : 'Carried ' + movedN + ' unfinished task(s) from ' + srcD + ' to ' + tgtD + '.',
+        ? (includeAllPrev ? 'No unfinished previous-day tasks before ' + tgtD + '.' : 'No unfinished tasks found on ' + srcD + '.')
+        : 'Shifted ' + movedN + ' unfinished task(s) from ' + (fromList.length === 1 ? fromList[0] : fromList.length + ' previous days') + ' to ' + tgtD + '.',
       workspace: ws,
     };
   }
@@ -1110,9 +1573,13 @@ function handleWorkspaceRoutes_(route, method, query, user, body) {
   }
 
   if (route === '/api/routine/apply-preset' && method === 'POST') {
-    var caseId = String(body.caseId || '');
+    var caseId = resolveCaseId_(body.caseId);
     var applyDate = validDate_(body.date);
     var includeBreaks = Boolean(body.includeBreaks);
+    var defaultExpanded = expandPreset_(caseId, includeBreaks, ws.extras.customCases || []);
+    if (defaultExpanded.length === 0) {
+      return { status: 400, error: 'Unknown routine preset case.' };
+    }
     if (ws.activePresetId && ws.masterSlots.length > 0) {
       ws.extras.savedCaseRoutines[ws.activePresetId] = ws.masterSlots;
     }
@@ -1122,7 +1589,7 @@ function handleWorkspaceRoutes_(route, method, query, user, body) {
       slots = ws.extras.savedCaseRoutines[caseId];
       restored = true;
     } else {
-      slots = expandPreset_(caseId, includeBreaks, ws.extras.customCases || []);
+      slots = defaultExpanded;
     }
     ws.masterSlots = slots;
     ws.activePresetId = caseId;
@@ -2036,6 +2503,9 @@ function handleGroupRoutes_(route, method, query, user, body) {
 
   if (sub === '/challenge/increment' && method === 'POST') {
     if (!g.weeklyChallenge) return { status: 400, error: 'No active challenge.' };
+    if (!g.weeklyChallenge.progressByUser || typeof g.weeklyChallenge.progressByUser !== 'object') {
+      g.weeklyChallenge.progressByUser = {};
+    }
     var prevVal = Number(g.weeklyChallenge.progressByUser[user.id] || 0);
     g.weeklyChallenge.progressByUser[user.id] = Math.max(0, prevVal + (Number(body.delta) || 1));
     g.weeklyChallenge.updatedAt = new Date().toISOString();
@@ -2043,10 +2513,81 @@ function handleGroupRoutes_(route, method, query, user, body) {
     return { status: 200, group: enrichGroup_(g, user.id) };
   }
 
+  if (sub === '/daily-challenge' && method === 'PUT') {
+    var dTitle = String(body.title || '').trim().slice(0, 140);
+    if (!dTitle) return { status: 400, error: 'Challenge title is required.' };
+    var dDate = validDate_(body.date);
+    var dType = body.targetType === 'mock' ? 'mock' : (body.targetType === 'custom' ? 'custom' : 'pyq');
+    var dMax = Math.max(1, Math.min(500, Math.round(Number(body.maxScore) || 200)));
+    var reuse = g.dailyChallenge && g.dailyChallenge.date === dDate && g.dailyChallenge.title === dTitle;
+    g.dailyChallenge = {
+      id: reuse ? g.dailyChallenge.id : ('dc_' + randomHex_(4)),
+      date: dDate,
+      title: dTitle,
+      targetType: dType,
+      maxScore: dMax,
+      setBy: user.name,
+      updatedAt: new Date().toISOString(),
+      submissions: reuse ? (g.dailyChallenge.submissions || []) : [],
+    };
+    upsertJsonRecord_(SHEET_GROUPS, gid, g);
+    return { status: 200, group: enrichGroup_(g, user.id) };
+  }
+
+  if (sub === '/daily-challenge/submit' && method === 'POST') {
+    if (!g.dailyChallenge) return { status: 400, error: 'No active daily challenge yet.' };
+    var dDone = body.completed !== false;
+    var hasDScore = body.score !== undefined && body.score !== null && String(body.score).trim() !== '';
+    var dScore = hasDScore ? Math.max(0, Math.min(g.dailyChallenge.maxScore, Number(body.score) || 0)) : undefined;
+    var dNote = String(body.note || '').trim().slice(0, 120);
+    var dSubs = (g.dailyChallenge.submissions || []).filter(function (s) { return s.userId !== user.id; });
+    var entry = {
+      userId: user.id,
+      userName: user.name,
+      completed: dDone,
+      maxScore: g.dailyChallenge.maxScore,
+      submittedAt: new Date().toISOString(),
+    };
+    if (dScore !== undefined) entry.score = dScore;
+    if (dNote) entry.note = dNote;
+    dSubs.push(entry);
+    g.dailyChallenge.submissions = dSubs;
+    g.dailyChallenge.updatedAt = new Date().toISOString();
+    upsertJsonRecord_(SHEET_GROUPS, gid, g);
+    return { status: 200, group: enrichGroup_(g, user.id) };
+  }
+
+  if (sub === '/shift-comparisons' && method === 'POST') {
+    var scLabel = String(body.shiftLabel || '').trim().slice(0, 100);
+    if (!scLabel) return { status: 400, error: 'Shift name is required.' };
+    var scEng = Math.max(0, Math.min(100, Number(body.eng) || 0));
+    var scReas = Math.max(0, Math.min(50, Number(body.reas) || 0));
+    var scGk = Math.max(0, Math.min(50, Number(body.gk) || 0));
+    var scTotal = Number((scEng + scReas + scGk).toFixed(2));
+    var scNorm = scLabel.toLowerCase();
+    var scList = (g.shiftComparisons || []).filter(function (e) {
+      return !(e.userId === user.id && String(e.shiftLabel || '').trim().toLowerCase() === scNorm);
+    });
+    scList.unshift({
+      id: 'sc_' + randomHex_(4),
+      shiftLabel: scLabel,
+      userId: user.id,
+      userName: user.name,
+      eng: scEng,
+      reas: scReas,
+      gk: scGk,
+      total: scTotal,
+      updatedAt: new Date().toISOString(),
+    });
+    g.shiftComparisons = scList.slice(0, 100);
+    upsertJsonRecord_(SHEET_GROUPS, gid, g);
+    return { status: 200, group: enrichGroup_(g, user.id) };
+  }
+
   if (sub === '/resources' && method === 'POST') {
     var rUrl = sanitizeUrl_(body.url);
     if (!rUrl) return { status: 400, error: 'Valid https:// URL required.' };
-    if (!g.sharedResources) g.sharedResources = [];
+    if (!Array.isArray(g.sharedResources)) g.sharedResources = [];
     g.sharedResources.push({
       id: 'res_' + randomHex_(4),
       title: String(body.title || 'Resource').trim().slice(0, 120),
@@ -2055,6 +2596,7 @@ function handleGroupRoutes_(route, method, query, user, body) {
       addedBy: user.name,
       createdAt: new Date().toISOString(),
     });
+    if (g.sharedResources.length > 100) g.sharedResources = g.sharedResources.slice(-100);
     upsertJsonRecord_(SHEET_GROUPS, gid, g);
     return { status: 201, group: enrichGroup_(g, user.id) };
   }
@@ -2067,18 +2609,21 @@ function handleGroupRoutes_(route, method, query, user, body) {
   }
 
   if (sub === '/polls' && method === 'POST') {
+    var pQuestion = String(body.question || '').trim().slice(0, 200);
+    if (!pQuestion) return { status: 400, error: 'Poll question is required.' };
     var opts = (Array.isArray(body.options) ? body.options : []).slice(0, 6).map(function (o, idx) {
-      return { id: 'opt_' + idx + '_' + randomHex_(2), label: String(o).trim().slice(0, 80), voterIds: [] };
-    });
+      return { id: 'opt_' + idx + '_' + randomHex_(2), label: String(o || '').trim().slice(0, 80), voterIds: [] };
+    }).filter(function (o) { return Boolean(o.label); });
     if (opts.length < 2) return { status: 400, error: 'At least 2 poll options required.' };
-    if (!g.polls) g.polls = [];
+    if (!Array.isArray(g.polls)) g.polls = [];
     g.polls.unshift({
       id: 'poll_' + randomHex_(4),
-      question: String(body.question || '').trim().slice(0, 200),
+      question: pQuestion,
       options: opts,
       createdBy: user.name,
       createdAt: new Date().toISOString(),
     });
+    g.polls = g.polls.slice(0, 50);
     upsertJsonRecord_(SHEET_GROUPS, gid, g);
     return { status: 201, group: enrichGroup_(g, user.id) };
   }
@@ -2087,8 +2632,9 @@ function handleGroupRoutes_(route, method, query, user, body) {
   if (voteM && method === 'POST') {
     var poll = (g.polls || []).find(function (p) { return p.id === voteM[1]; });
     if (!poll) return { status: 404, error: 'Poll not found.' };
-    poll.options.forEach(function (o) {
-      o.voterIds = o.voterIds.filter(function (v) { return v !== user.id; });
+    (poll.options || []).forEach(function (o) {
+      var vids = Array.isArray(o.voterIds) ? o.voterIds : [];
+      o.voterIds = vids.filter(function (v) { return v !== user.id; });
       if (o.id === body.optionId) o.voterIds.push(user.id);
     });
     upsertJsonRecord_(SHEET_GROUPS, gid, g);
@@ -2110,6 +2656,10 @@ function handleGroupRoutes_(route, method, query, user, body) {
 
   if (sub === '/dictation-sync/submit' && method === 'POST') {
     if (!g.dictationSync) return { status: 400, error: 'No active dictation session.' };
+    if (!Array.isArray(g.dictationSync.submissions)) g.dictationSync.submissions = [];
+    g.dictationSync.submissions = g.dictationSync.submissions.filter(function (s) {
+      return s.userId !== user.id;
+    });
     g.dictationSync.submissions.push({
       userId: user.id,
       userName: user.name,
@@ -2118,6 +2668,9 @@ function handleGroupRoutes_(route, method, query, user, body) {
       netTypingWpm: body.netTypingWpm ? Number(body.netTypingWpm) : undefined,
       submittedAt: new Date().toISOString(),
     });
+    if (g.dictationSync.submissions.length > 50) {
+      g.dictationSync.submissions = g.dictationSync.submissions.slice(-50);
+    }
     upsertJsonRecord_(SHEET_GROUPS, gid, g);
     return { status: 200, group: enrichGroup_(g, user.id) };
   }
@@ -2125,7 +2678,7 @@ function handleGroupRoutes_(route, method, query, user, body) {
   if (sub === '/peer-essays' && method === 'POST') {
     var content = String(body.content || '').trim().slice(0, 4000);
     if (!content) return { status: 400, error: 'Essay content required.' };
-    if (!g.peerEssays) g.peerEssays = [];
+    if (!Array.isArray(g.peerEssays)) g.peerEssays = [];
     g.peerEssays.unshift({
       id: 'pe_' + randomHex_(4),
       authorId: user.id,
@@ -2137,6 +2690,7 @@ function handleGroupRoutes_(route, method, query, user, body) {
       createdAt: new Date().toISOString(),
       reviews: [],
     });
+    g.peerEssays = g.peerEssays.slice(0, 40);
     upsertJsonRecord_(SHEET_GROUPS, gid, g);
     return { status: 201, group: enrichGroup_(g, user.id) };
   }
@@ -2145,6 +2699,7 @@ function handleGroupRoutes_(route, method, query, user, body) {
   if (revM && method === 'POST') {
     var pe = (g.peerEssays || []).find(function (x) { return x.id === revM[1]; });
     if (!pe) return { status: 404, error: 'Essay not found.' };
+    if (!Array.isArray(pe.reviews)) pe.reviews = [];
     var totalScore = Number(body.structure || 0) + Number(body.legal || 0) +
       Number(body.grammar || 0) + Number(body.wordLimit || 0) + Number(body.conclusion || 0);
     pe.reviews.push({
@@ -2159,22 +2714,26 @@ function handleGroupRoutes_(route, method, query, user, body) {
       comment: String(body.comment || '').trim().slice(0, 500),
       reviewedAt: new Date().toISOString(),
     });
+    if (pe.reviews.length > 30) pe.reviews = pe.reviews.slice(-30);
     upsertJsonRecord_(SHEET_GROUPS, gid, g);
     return { status: 200, group: enrichGroup_(g, user.id) };
   }
 
   if (sub === '/travel-tag' && method === 'POST') {
-    if (!g.travelTags) g.travelTags = [];
+    var tCity = String(body.city || '').trim().slice(0, 80);
+    if (!tCity) return { status: 400, error: 'City name is required.' };
+    if (!Array.isArray(g.travelTags)) g.travelTags = [];
     g.travelTags = g.travelTags.filter(function (t) { return t.userId !== user.id; });
     g.travelTags.push({
       userId: user.id,
       userName: user.name,
       examName: String(body.examName || '').trim().slice(0, 100),
-      city: String(body.city || '').trim().slice(0, 80),
+      city: tCity,
       shift: String(body.shift || '').trim().slice(0, 40),
       date: validDate_(body.date),
       updatedAt: new Date().toISOString(),
     });
+    if (g.travelTags.length > 100) g.travelTags = g.travelTags.slice(-100);
     upsertJsonRecord_(SHEET_GROUPS, gid, g);
     return { status: 200, group: enrichGroup_(g, user.id) };
   }
@@ -2215,12 +2774,14 @@ function handleGroupRoutes_(route, method, query, user, body) {
       if (!g.silentSprint || g.silentSprint.endsAt <= nowMs) {
         return { status: 400, error: 'No active silent sprint to join.' };
       }
+      if (!Array.isArray(g.silentSprint.participants)) g.silentSprint.participants = [];
       if (!g.silentSprint.participants.some(function (p) { return p.userId === user.id; })) {
         g.silentSprint.participants.push({ userId: user.id, userName: user.name, joinedAt: nowMs });
       }
     } else if (spAction === 'leave') {
       if (g.silentSprint) {
-        g.silentSprint.participants = g.silentSprint.participants.filter(function (p) {
+        var spParts = Array.isArray(g.silentSprint.participants) ? g.silentSprint.participants : [];
+        g.silentSprint.participants = spParts.filter(function (p) {
           return p.userId !== user.id;
         });
         if (g.silentSprint.participants.length === 0) g.silentSprint = null;
@@ -2249,15 +2810,41 @@ function handleGroupRoutes_(route, method, query, user, body) {
     return { status: 200, group: enrichGroup_(g, user.id) };
   }
 
+  if (sub === '/leave' && method === 'POST') {
+    if (g.adminId === user.id) {
+      return { status: 400, error: 'Admins should delete the group instead of leaving.' };
+    }
+    g.members = (g.members || []).filter(function (mem) { return mem.userId !== user.id; });
+    upsertJsonRecord_(SHEET_GROUPS, gid, g);
+    return { status: 200, ok: true };
+  }
+
+  if (sub === '' && method === 'DELETE') {
+    if (g.adminId !== user.id) {
+      return { status: 403, error: 'Only the group admin can delete this group.' };
+    }
+    deleteJsonRecord_(SHEET_GROUPS, gid);
+    deleteJsonRecord_(SHEET_MESSAGES, gid);
+    return { status: 200, ok: true };
+  }
+
   return { status: 404, error: 'Group endpoint not found.' };
 }
 
 // ---------------------------------------------------------------------------
 // Built-In 4 PDF Routine Presets Expander
 // ---------------------------------------------------------------------------
+function resolveCaseId_(caseId) {
+  var trimmed = String(caseId || '').trim();
+  if (trimmed === 'case-4-ssc-cbt-reset') return 'case-4-ssc-reset';
+  return trimmed;
+}
+
 function expandPreset_(caseId, includeBreaks, customCases) {
+  var canonical = resolveCaseId_(caseId);
   var all = BUILTIN_PRESETS.concat(customCases || []);
-  var preset = all.find(function (p) { return p.id === caseId; }) || BUILTIN_PRESETS[0];
+  var preset = all.find(function (p) { return p.id === canonical; });
+  if (!preset) return [];
   var out = [];
   (preset.rows || []).forEach(function (row) {
     if (row.isBreak && !includeBreaks) return;
@@ -2316,11 +2903,11 @@ function getBuiltInPresets_() {
       caseNumber: 1,
       rows: [
         { startTime: '06:15', endTime: '07:15', weekdaySubject: 'Shorthand', weekdayTask: 'Legal Vocab & Pitman Outlines @ 105-110 WPM', saturdaySubject: 'Shorthand', saturdayTask: 'Weekly Legal Outlines Revision', sundaySubject: 'Rest', sundayTask: 'Light Reading / Rest', priority: 'Q1' },
-        { startTime: '08:00', endTime: '11:00', weekdaySubject: 'English', weekdayTask: 'Class: English Grammar, Legal Comprehension & Spelling', saturdaySubject: 'Forms', saturdayTask: 'Form Search & Admit Card Updates', sundaySubject: 'Forms', sundayTask: 'Form Filling & Documentation', priority: 'Q1' },
-        { startTime: '11:00', endTime: '12:00', weekdaySubject: 'Shorthand', weekdayTask: 'Shorthand Session 1: Two 5-min unseen legal dictations @ 105-110 WPM', saturdaySubject: 'Shorthand', saturdayTask: 'Full AHC 100 WPM Shorthand Mock (500w)', sundaySubject: 'Rest', sundayTask: 'Holiday / Rest', priority: 'Q1' },
-        { startTime: '12:00', endTime: '13:00', weekdaySubject: 'Typing', weekdayTask: 'MS Word Formatting & 45+ WPM English Typing', saturdaySubject: 'Typing', saturdayTask: 'MS Word Formatting Speed Test', sundaySubject: 'Rest', sundayTask: 'Holiday / Rest', priority: 'Q1' },
-        { startTime: '13:45', endTime: '15:45', weekdaySubject: 'Shorthand', weekdayTask: 'AHC Stage-II Full Simulation (x2): 500w @ 100 WPM -> 30-min transcription', saturdaySubject: 'Shorthand', saturdayTask: 'Back-to-Back 30-Min Transcription Sprints', sundaySubject: 'Rest', sundayTask: 'Holiday / Rest', priority: 'Q1' },
-        { startTime: '16:00', endTime: '17:00', weekdaySubject: 'GK & Computer', weekdayTask: 'Light GK & Computer Awareness', saturdaySubject: 'Typing', saturdayTask: 'Weak Formatting / Typing Drill', sundaySubject: 'Rest', sundayTask: 'Holiday / Rest', priority: 'Q2' },
+        { startTime: '08:00', endTime: '11:00', weekdaySubject: 'Shorthand', weekdayTask: 'Offline Stenography Class (08:00 - 11:00 AM): English Grammar, Legal Comprehension & Spelling', saturdaySubject: 'Forms', saturdayTask: 'Form Search & Admit Card Updates', sundaySubject: 'Buffer', sundayTask: 'Catch-Up Buffer: Clear Auto-Shifted Tasks & Forms', priority: 'Q1' },
+        { startTime: '11:00', endTime: '12:00', weekdaySubject: 'Shorthand', weekdayTask: 'Shorthand Session 1 (Speed & Pad Reading): Two 5-min unseen legal dictations @ 105-110 WPM', saturdaySubject: 'Shorthand', saturdayTask: 'Full AHC 100 WPM Shorthand Mock (500w)', sundaySubject: 'Buffer', sundayTask: 'Catch-Up Buffer: Pending Weak-Section Drill', priority: 'Q1' },
+        { startTime: '12:00', endTime: '13:00', weekdaySubject: 'Typing', weekdayTask: 'MS Word Formatting & Typing: 15-min 45+ WPM (<=2% errors) + 45-min formatted text drills', saturdaySubject: 'Typing', saturdayTask: 'MS Word Formatting Speed Test', sundaySubject: 'Revision', sundayTask: 'Weekly Mistake Outlines & Formatting Revision', priority: 'Q1' },
+        { startTime: '13:45', endTime: '15:45', weekdaySubject: 'Shorthand', weekdayTask: 'AHC Stage-II Full Simulation (x2): 500w @ 100 WPM -> 30-min transcription', saturdaySubject: 'Shorthand', saturdayTask: 'Back-to-Back 30-Min Transcription Sprints', sundaySubject: 'Buffer', sundayTask: 'Sunday Catch-Up Buffer: Finish Auto-Shifted Unfinished Tasks & Audit', priority: 'Q1' },
+        { startTime: '16:00', endTime: '17:00', weekdaySubject: 'GK & Computer', weekdayTask: 'Light GK & Computer Awareness', saturdaySubject: 'Typing', saturdayTask: 'Weak Formatting / Typing Drill', sundaySubject: 'Rest', sundayTask: 'Buffer Flex / Rest', priority: 'Q2' },
         { startTime: '18:00', endTime: '20:00', weekdaySubject: 'Audit', weekdayTask: 'Deep Transcription & Formatting Audit (write misread outlines 10x)', saturdaySubject: 'Audit', saturdayTask: 'Weekly Mistake Outline Notebook Review', sundaySubject: 'Rest', sundayTask: 'Holiday / Rest', priority: 'Q1' },
         { startTime: '20:45', endTime: '23:00', weekdaySubject: 'Shorthand', weekdayTask: 'Shorthand Session 2 (Exam-Mode): Unseen judgment @ 100 WPM -> 30-min transcription', saturdaySubject: 'Shorthand', saturdayTask: 'Pitman Contractions & Legal Phrases Drill', sundaySubject: 'Rest', sundayTask: 'Early Sleep & Monday Prep', priority: 'Q1' },
       ],
@@ -2330,11 +2917,11 @@ function getBuiltInPresets_() {
       caseNumber: 2,
       rows: [
         { startTime: '06:15', endTime: '07:15', weekdaySubject: 'Shorthand', weekdayTask: 'High-Speed Legal Outlines (115-120 WPM) & Translation Vocab', saturdaySubject: 'Shorthand', saturdayTask: 'Weekly Legal Outlines & Glossary Revision', sundaySubject: 'Rest', sundayTask: 'Light Reading / Rest', priority: 'Q1' },
-        { startTime: '08:00', endTime: '11:00', weekdaySubject: 'English', weekdayTask: 'Class: Descriptive English, Letters, Precis & Hindi-English Translation', saturdaySubject: 'Forms', saturdayTask: 'Form Search & DHC Portal Updates', sundaySubject: 'Forms', sundayTask: 'Form Filling & Documentation', priority: 'Q1' },
-        { startTime: '11:00', endTime: '12:00', weekdaySubject: 'Shorthand', weekdayTask: 'Shorthand Session 1 (115-120 WPM): Two 5-min SC/DHC dictations', saturdaySubject: 'Shorthand', saturdayTask: 'Full DHC 110 WPM Skill Mock (550w)', sundaySubject: 'Rest', sundayTask: 'Holiday / Rest', priority: 'Q1' },
-        { startTime: '12:00', endTime: '13:00', weekdaySubject: 'Descriptive', weekdayTask: 'Editorial Reading & 250-word Essay Outlining', saturdaySubject: 'Descriptive', saturdayTask: 'Top 5 Weekly Editorial Summaries', sundaySubject: 'Rest', sundayTask: 'Holiday / Rest', priority: 'Q2' },
-        { startTime: '13:45', endTime: '15:45', weekdaySubject: 'Descriptive', weekdayTask: 'DHC Stage-III Descriptive Mains (120 Mins)', altDays: [{ days: ['Tuesday', 'Thursday'], subject: 'Translation', task: '4 Hindi-English Translation Passages + Precis' }], saturdaySubject: 'Descriptive', saturdayTask: 'Full 120-Min DHC Descriptive Mock', sundaySubject: 'Rest', sundayTask: 'Holiday / Rest', priority: 'Q1' },
-        { startTime: '16:00', endTime: '17:00', weekdaySubject: 'Typing', weekdayTask: '45+ WPM Typing (<=3% Errors) & Legal Current Affairs', saturdaySubject: 'GK & Legal', saturdayTask: 'Landmark Judgments & Interview Prep', sundaySubject: 'Rest', sundayTask: 'Holiday / Rest', priority: 'Q2' },
+        { startTime: '08:00', endTime: '11:00', weekdaySubject: 'Shorthand', weekdayTask: 'Offline Stenography Class (08:00 - 11:00 AM): Descriptive English, Letters, Precis & Hindi-English Translation', saturdaySubject: 'Forms', saturdayTask: 'Form Search & DHC Portal Updates', sundaySubject: 'Buffer', sundayTask: 'Catch-Up Buffer: Clear Auto-Shifted Tasks & Forms', priority: 'Q1' },
+        { startTime: '11:00', endTime: '12:00', weekdaySubject: 'Shorthand', weekdayTask: 'Shorthand Session 1 (115-120 WPM): Two 5-min unseen SC/Delhi HC judgment dictations', saturdaySubject: 'Shorthand', saturdayTask: 'Full DHC 110 WPM Skill Mock (550w)', sundaySubject: 'Buffer', sundayTask: 'Catch-Up Buffer: Pending Weak-Section Drill', priority: 'Q1' },
+        { startTime: '12:00', endTime: '13:00', weekdaySubject: 'Reading', weekdayTask: 'Editorial Reading & Essay Outlining: Legal & constitutional editorials + 250w essay skeletons', saturdaySubject: 'Reading', saturdayTask: 'Top 5 Weekly Editorial Summaries', sundaySubject: 'Revision', sundayTask: 'Weekly Editorial Summaries & Legal Glossary Revision', priority: 'Q2' },
+        { startTime: '13:45', endTime: '15:45', weekdaySubject: 'Descriptive', weekdayTask: 'DHC Stage-III Descriptive Mains (120 Mins)', altDays: [{ days: ['Tuesday', 'Thursday'], subject: 'Translation', task: '4 Hindi-English Translation Passages + Precis' }], saturdaySubject: 'Descriptive', saturdayTask: 'Full 120-Min DHC Descriptive Mock', sundaySubject: 'Buffer', sundayTask: 'Sunday Catch-Up Buffer: Finish Auto-Shifted Unfinished Tasks & Audit', priority: 'Q1' },
+        { startTime: '16:00', endTime: '17:00', weekdaySubject: 'Typing', weekdayTask: '45+ WPM Typing (<=3% Errors) & Legal Current Affairs', saturdaySubject: 'GK & Legal', saturdayTask: 'Landmark Judgments & Interview Prep', sundaySubject: 'Rest', sundayTask: 'Buffer Flex / Rest', priority: 'Q2' },
         { startTime: '18:00', endTime: '20:00', weekdaySubject: 'Audit', weekdayTask: 'Self-Grading & Mistake Audit (250w Essay, Letter, Translation)', saturdaySubject: 'Audit', saturdayTask: 'Weekly Essay & Translation Error Audit', sundaySubject: 'Rest', sundayTask: 'Holiday / Rest', priority: 'Q1' },
         { startTime: '20:45', endTime: '23:00', weekdaySubject: 'Shorthand', weekdayTask: 'Shorthand Session 2 (DHC Exam-Mode): 550w @ 110 WPM -> 45-min transcription', saturdaySubject: 'Shorthand', saturdayTask: 'High-Speed Legal Phraseology Drill', sundaySubject: 'Rest', sundayTask: 'Early Sleep & Monday Prep', priority: 'Q1' },
       ],
@@ -2344,11 +2931,11 @@ function getBuiltInPresets_() {
       caseNumber: 3,
       rows: [
         { startTime: '06:15', endTime: '07:15', weekdaySubject: 'Shorthand', weekdayTask: 'High-Speed Legal Outlines (120 WPM) & Hindi-English Glossary', saturdaySubject: 'Shorthand', saturdayTask: 'Weekly Legal Outlines & Glossary Review', sundaySubject: 'Rest', sundayTask: 'Light Reading / Rest', priority: 'Q1' },
-        { startTime: '08:00', endTime: '11:00', weekdaySubject: 'English', weekdayTask: 'Class: English Grammar, Comprehension, Essay/Letter & Translation', saturdaySubject: 'Forms', saturdayTask: 'Form Search & Exam Schedule Check', sundaySubject: 'Forms', sundayTask: 'Form Filling & Documentation', priority: 'Q1' },
-        { startTime: '11:00', endTime: '12:00', weekdaySubject: 'Shorthand', weekdayTask: 'Shorthand Session 1 (115-120 WPM): Two 5-min unseen legal dictations', saturdaySubject: 'Shorthand', saturdayTask: 'Combined 110 WPM Legal Skill Mock', sundaySubject: 'Rest', sundayTask: 'Holiday / Rest', priority: 'Q1' },
-        { startTime: '12:00', endTime: '13:00', weekdaySubject: 'Descriptive', weekdayTask: 'Editorial Reading for 250w Essays', altDays: [{ days: ['Tuesday', 'Thursday'], subject: 'Typing', task: 'AHC MS Word Formatting + 45 WPM Typing' }], saturdaySubject: 'Typing', saturdayTask: 'MS Word Formatting + Editorial Digest', sundaySubject: 'Rest', sundayTask: 'Holiday / Rest', priority: 'Q1' },
-        { startTime: '13:45', endTime: '15:45', weekdaySubject: 'Descriptive', weekdayTask: 'Full 120-Min DHC Descriptive Mock (Essay, Letter, Grammar, Translation)', altDays: [{ days: ['Tuesday', 'Thursday'], subject: 'Shorthand', task: 'Dual AHC 30-Min Sprints (two 500w @ 100 WPM passages)' }], saturdaySubject: 'Descriptive', saturdayTask: 'Full 120-Min DHC Descriptive Mock', sundaySubject: 'Rest', sundayTask: 'Holiday / Rest', priority: 'Q1' },
-        { startTime: '16:00', endTime: '17:00', weekdaySubject: 'Translation', weekdayTask: 'Hindi-English Legal Translation (2 passages)', altDays: [{ days: ['Tuesday', 'Thursday'], subject: 'GK & Legal', task: 'Current Legal & Constitutional Affairs' }], saturdaySubject: 'Audit', saturdayTask: 'Weak Area Drill (Formatting / Translation)', sundaySubject: 'Rest', sundayTask: 'Holiday / Rest', priority: 'Q2' },
+        { startTime: '08:00', endTime: '11:00', weekdaySubject: 'Shorthand', weekdayTask: 'Offline Stenography Class (08:00 - 11:00 AM): English Grammar, Comprehension, Essay/Letter & Translation', saturdaySubject: 'Forms', saturdayTask: 'Form Search & Exam Schedule Check', sundaySubject: 'Buffer', sundayTask: 'Catch-Up Buffer: Clear Auto-Shifted Tasks & Forms', priority: 'Q1' },
+        { startTime: '11:00', endTime: '12:00', weekdaySubject: 'Shorthand', weekdayTask: 'Shorthand Session 1 (115-120 WPM): Two 5-min unseen legal dictations + rapid aloud read-back', saturdaySubject: 'Shorthand', saturdayTask: 'Combined 110 WPM Legal Skill Mock', sundaySubject: 'Buffer', sundayTask: 'Catch-Up Buffer: Pending Weak-Section Drill', priority: 'Q1' },
+        { startTime: '12:00', endTime: '13:00', weekdaySubject: 'Reading', weekdayTask: 'Editorial Reading for 250w Essays', altDays: [{ days: ['Tuesday', 'Thursday'], subject: 'Typing', task: 'AHC MS Word Formatting + 45 WPM Typing' }], saturdaySubject: 'Typing', saturdayTask: 'MS Word Formatting + Editorial Digest', sundaySubject: 'Revision', sundayTask: 'Weekly Outlines, Formatting & Essay Skeleton Revision', priority: 'Q1' },
+        { startTime: '13:45', endTime: '15:45', weekdaySubject: 'Descriptive', weekdayTask: 'Full 120-Min DHC Descriptive Mock (Essay, Letter, Grammar, Translation)', altDays: [{ days: ['Tuesday', 'Thursday'], subject: 'Shorthand', task: 'Dual AHC 30-Min Sprints (two 500w @ 100 WPM passages)' }], saturdaySubject: 'Descriptive', saturdayTask: 'Full 120-Min DHC Descriptive Mock', sundaySubject: 'Buffer', sundayTask: 'Sunday Catch-Up Buffer: Finish Auto-Shifted Unfinished Tasks & Audit', priority: 'Q1' },
+        { startTime: '16:00', endTime: '17:00', weekdaySubject: 'Translation', weekdayTask: 'Hindi-English Legal Translation (2 passages)', altDays: [{ days: ['Tuesday', 'Thursday'], subject: 'GK & Legal', task: 'Current Legal & Constitutional Affairs' }], saturdaySubject: 'Audit', saturdayTask: 'Weak Area Drill (Formatting / Translation)', sundaySubject: 'Rest', sundayTask: 'Buffer Flex / Rest', priority: 'Q2' },
         { startTime: '18:00', endTime: '20:00', weekdaySubject: 'Audit', weekdayTask: 'Deep Audit: Grade Descriptive / AHC transcriptions; rewrite outlines 10x', saturdaySubject: 'Audit', saturdayTask: 'Weekly Mistake Notebook & Essay Review', sundaySubject: 'Rest', sundayTask: 'Holiday / Rest', priority: 'Q1' },
         { startTime: '20:45', endTime: '23:00', weekdaySubject: 'Shorthand', weekdayTask: 'Shorthand Session 2 (DHC 110 WPM Exam-Mode): 550w -> 45-min transcription', saturdaySubject: 'Shorthand', saturdayTask: 'Pitman Contractions & Legal Phrases Drill', sundaySubject: 'Rest', sundayTask: 'Early Sleep & Monday Prep', priority: 'Q1' },
       ],
@@ -2358,11 +2945,11 @@ function getBuiltInPresets_() {
       caseNumber: 4,
       rows: [
         { startTime: '06:15', endTime: '07:15', weekdaySubject: 'English', weekdayTask: 'SSC PYQ Vocab (Blackbook) + Mistake Outlines', saturdaySubject: 'English', saturdayTask: 'Weekly Vocab & Mistake Outline Revision', sundaySubject: 'Rest', sundayTask: 'Light Reading / Rest', priority: 'Q1' },
-        { startTime: '08:00', endTime: '11:00', weekdaySubject: 'English & Reasoning', weekdayTask: 'Class: English Grammar Rules & Reasoning Speed Tricks', saturdaySubject: 'Forms', saturdayTask: 'Form Search & Exam Notification Check', sundaySubject: 'Forms', sundayTask: 'Form Filling & Documentation', priority: 'Q1' },
-        { startTime: '11:00', endTime: '12:00', weekdaySubject: 'Shorthand', weekdayTask: 'Shorthand Session 1 (80-100 WPM): Kailash Chandra / Legal + 7-min pad reading', saturdaySubject: 'Shorthand', saturdayTask: 'Full SSC 80 & 100 WPM Skill Mock', sundaySubject: 'Rest', sundayTask: 'Holiday / Rest', priority: 'Q1' },
-        { startTime: '12:00', endTime: '13:00', weekdaySubject: 'GK & GS', weekdayTask: 'High-Yield Static GK & Current Affairs (30-Day GK Checklist)', saturdaySubject: 'GK & GS', saturdayTask: 'Weekly GK Checklist Revision', sundaySubject: 'Rest', sundayTask: 'Holiday / Rest', priority: 'Q1' },
-        { startTime: '13:45', endTime: '15:45', weekdaySubject: 'Mock CBT', weekdayTask: 'Full 2-Hour Mock CBT (55m Eng · 35m Reas · 15m GK · 15m Review)', saturdaySubject: 'Mock CBT', saturdayTask: 'Full 2-Hour Weekly Benchmark Mock CBT', sundaySubject: 'Rest', sundayTask: 'Holiday / Rest', priority: 'Q1' },
-        { startTime: '16:00', endTime: '17:00', weekdaySubject: 'Typing & Computer', weekdayTask: '25-min English Typing + 35-min Computer', altDays: [{ days: ['Tuesday', 'Wednesday', 'Friday'], subject: 'Computer & Bihar GK', task: 'Computer Awareness, Bihar GK & Hindi' }], saturdaySubject: 'Reasoning', saturdayTask: 'Reasoning Puzzle & Series Speed Drill', sundaySubject: 'Rest', sundayTask: 'Holiday / Rest', priority: 'Q2' },
+        { startTime: '08:00', endTime: '11:00', weekdaySubject: 'Shorthand', weekdayTask: 'Offline Stenography Class (08:00 - 11:00 AM): English Grammar Rules & Reasoning Speed Tricks', saturdaySubject: 'Forms', saturdayTask: 'Form Search & Exam Notification Check', sundaySubject: 'Buffer', sundayTask: 'Catch-Up Buffer: Clear Auto-Shifted Tasks & Form Documentation', priority: 'Q1' },
+        { startTime: '11:00', endTime: '12:00', weekdaySubject: 'Shorthand', weekdayTask: 'Shorthand Session 1 (80-100 WPM): Unseen KC/Legal dictation + 7-min silent pad reading', saturdaySubject: 'Shorthand', saturdayTask: 'Full SSC 80 & 100 WPM Skill Mock', sundaySubject: 'Buffer', sundayTask: 'Catch-Up Buffer: Pending Weak-Section Drill', priority: 'Q1' },
+        { startTime: '12:00', endTime: '13:00', weekdaySubject: 'GK & GS', weekdayTask: 'High-Yield Static GK & Current Affairs (30-Day GK Checklist)', saturdaySubject: 'GK & GS', saturdayTask: 'Weekly GK Checklist Revision', sundaySubject: 'Revision', sundayTask: 'Weekly 30-Day GK & Mistake Notebook Revision', priority: 'Q1' },
+        { startTime: '13:45', endTime: '15:45', weekdaySubject: 'Mock CBT', weekdayTask: 'Full 2-Hour Mock CBT (55m Eng · 35m Reas · 15m GK · 15m Review)', saturdaySubject: 'Mock CBT', saturdayTask: 'Full 2-Hour Weekly Benchmark Mock CBT', sundaySubject: 'Buffer', sundayTask: 'Sunday Catch-Up Buffer: Finish Auto-Shifted Unfinished Tasks & Weekly Audit', priority: 'Q1' },
+        { startTime: '16:00', endTime: '17:00', weekdaySubject: 'Typing & Computer', weekdayTask: 'Mon & Thu: 25-min English Typing (98.5 maintenance) + 35-min Computer Basics', altDays: [{ days: ['Tuesday', 'Wednesday', 'Friday'], subject: 'Computer & Bihar GK', task: 'Computer Awareness, Bihar GK & Hindi' }], saturdaySubject: 'Reasoning', saturdayTask: 'Reasoning Puzzle & Series Speed Drill', sundaySubject: 'Rest', sundayTask: 'Buffer Flex / Rest', priority: 'Q2' },
         { startTime: '18:00', endTime: '20:00', weekdaySubject: 'Mock Analysis', weekdayTask: 'Deep Mock Analysis + 3 Cloze Tests & 2 RCs daily', saturdaySubject: 'Mock Analysis', saturdayTask: 'Weekly Mistake Notebook Audit', sundaySubject: 'Rest', sundayTask: 'Holiday / Rest', priority: 'Q1' },
         { startTime: '20:45', endTime: '23:00', weekdaySubject: 'Shorthand', weekdayTask: 'Shorthand Session 2 (98% Accuracy Drill): 800/1000w -> 7-min read -> transcription', saturdaySubject: 'Shorthand', saturdayTask: 'Pitman Grammalogues & Contractions', sundaySubject: 'Rest', sundayTask: 'Early Sleep & Monday Prep', priority: 'Q1' },
       ],

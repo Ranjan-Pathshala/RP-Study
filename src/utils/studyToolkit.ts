@@ -1,13 +1,16 @@
 import {
   DailyReflection,
   DailyTask,
+  ExamFormEntry,
   ExamItem,
   Flashcard,
   GkDayProgress,
   GroupSharedSlot,
   MockExamTemplateId,
+  StenoClassCheckIn,
   StudyHubExtras,
   SyllabusCustomTopic,
+  TestbookMockEntry,
 } from '../types/study';
 import {
   addDaysISO,
@@ -57,6 +60,7 @@ export const MOCK_EXAM_TEMPLATES: Record<MockExamTemplateId, MockExamTemplate> =
       'SSC Steno Grade D': 156,
       'AHC PS Stage-I': 165,
       'Delhi HC SPA CBT': 172,
+      'Patna HC PA / Steno': 158,
     },
   },
   'ssc-cgl': {
@@ -327,6 +331,12 @@ export function createDefaultExtras(): StudyHubExtras {
     pyqPyctProgress: {},
     pyqMatrixProgress: {},
     pyqWeeklyLogs: [],
+    customPyqShifts: [],
+    autoCarryOverdue: true,
+    stenoAttendance: [],
+    preferredExamShift: 'morning',
+    examShiftStart: '09:00',
+    examShiftEnd: '11:00',
     dailyStartTimes: {},
     weeklySubjectTargets: {},
   };
@@ -344,7 +354,9 @@ export function detectExternalLauncher(
     hay.includes('dictation') ||
     hay.includes('typing') ||
     hay.includes('outline') ||
-    hay.includes('transcription')
+    hay.includes('transcription') ||
+    hay.includes('formatting') ||
+    hay.includes('kailash chandra')
   ) {
     return { label: 'RP Skill', url: RP_SKILL_URL, platform: 'rp-skill' };
   }
@@ -355,7 +367,11 @@ export function detectExternalLauncher(
     hay.includes('cloze') ||
     hay.includes('reasoning') ||
     hay.includes('pyq') ||
-    hay.includes('ssc')
+    hay.includes('ssc') ||
+    hay.includes('blackbook') ||
+    hay.includes('comprehension') ||
+    hay.includes('editorial') ||
+    hay.includes('patna hc')
   ) {
     return { label: 'Testbook', url: TESTBOOK_URL, platform: 'testbook' };
   }
@@ -368,10 +384,12 @@ export function recommendRoutineCase(
   latestErrorPct: number
 ): { caseId: string; caseLabel: string; reason: string } {
   if (avgMockTotal > 0 && avgMockTotal < 165) {
+    const gapLow = Math.max(0, Math.round(180 - avgMockTotal));
+    const gapHigh = Math.max(0, Math.round(190 - avgMockTotal));
     return {
       caseId: 'case-4-ssc-cbt-reset',
-      caseLabel: 'Case 4 · SSC CBT 180+ & 98% Steno Reset',
-      reason: `Mock avg ${avgMockTotal.toFixed(0)}/200 — build CBT 180+ base + 98% accuracy.`,
+      caseLabel: 'Case 4 · SSC CBT 180–190 & 98% Steno Reset',
+      reason: `Mock avg ${avgMockTotal.toFixed(0)}/200 (+${gapLow}–${gapHigh} marks to 180–190) — build CBT base + Patna HC + 98% accuracy.`,
     };
   }
   if (latestWpm >= 110 && latestErrorPct <= 4) {
@@ -1498,4 +1516,466 @@ export function computeExamDayMode(
   };
 }
 
+/**
+ * Classifies a completed daily task so the Today view can offer a 1-row inline
+ * result logger straight into Mock Logs or RP Skill Logs (zero tab switching).
+ */
+export function detectTaskResultKind(
+  task: Pick<DailyTask, 'subject' | 'taskName' | 'refLink'>
+): 'mock' | 'skill' | null {
+  const hay = `${task.subject || ''} ${task.taskName || ''}`.toLowerCase();
+
+  // Skip pure audit/review/theory tasks so the prompt only appears for scored attempts
+  const isReviewOnly =
+    /\b(audit|analysis|mistake|error log|red-pen|outline notebook|grammalogue|read-back|glossary)\b/.test(
+      hay
+    ) && !/\b(full 2-hour|full mock|simulation|exam-mode|dictation|transcription|typing sprint|skill mock)\b/.test(hay);
+  if (isReviewOnly) return null;
+
+  if (
+    /\b(mock|cbt|testbook|sectional|full test|pyp|re-attempt|benchmark mock)\b/.test(hay) &&
+    !/\b(skill mock|shorthand mock|dictation mock|typing mock|descriptive mock|mains mock)\b/.test(hay)
+  ) {
+    return 'mock';
+  }
+
+  if (
+    /\b(rp skill|shorthand|dictation|typing|transcription|wpm|steno sprint|skill mock)\b/.test(hay) &&
+    !/\b(vocab|outline revision|phrase revision)\b/.test(hay)
+  ) {
+    return 'skill';
+  }
+
+  return null;
+}
+
+export interface ScoreGapSection {
+  key: 'eng' | 'reas' | 'gk';
+  label: string;
+  maxMarks: number;
+  currentAvg: number;
+  target180: number;
+  target190: number;
+  gap180: number;
+  gap190: number;
+  pctOf180: number;
+}
+
+export interface ScoreGapForecastResult {
+  usingBaseline: boolean;
+  sampleCount: number;
+  currentTotal: number;
+  targetLow: number;
+  targetHigh: number;
+  gapToLow: number;
+  gapToHigh: number;
+  sections: ScoreGapSection[];
+  topFocusSection: ScoreGapSection;
+  trendPerMock: number | null;
+  estMocksToLow: number | null;
+}
+
+/**
+ * Pure forecast calculator for the SSC Steno 180–190 / 200 goal.
+ * Uses up to the latest 5 full CBT mocks (excluding sectional tests).
+ * Falls back to baseline (Eng 78, Reas 41, GK 21 = 140/200) when none are logged.
+ */
+export function computeScoreGapForecast(
+  mockLogs: TestbookMockEntry[],
+  targetLow = 180,
+  targetHigh = 190
+): ScoreGapForecastResult {
+  const fullMocks = (Array.isArray(mockLogs) ? mockLogs : [])
+    .filter((m) => m && m.testKind !== 'sectional')
+    .sort((a, b) => (a.date || '').localeCompare(b.date || ''));
+
+  const recent = fullMocks.slice(-5);
+  const usingBaseline = recent.length === 0;
+
+  const avgEng = usingBaseline
+    ? 78
+    : Number((recent.reduce((s, m) => s + (Number(m.eng) || 0), 0) / recent.length).toFixed(1));
+  const avgReas = usingBaseline
+    ? 41
+    : Number((recent.reduce((s, m) => s + (Number(m.reas) || 0), 0) / recent.length).toFixed(1));
+  const avgGk = usingBaseline
+    ? 21
+    : Number((recent.reduce((s, m) => s + (Number(m.gk) || 0), 0) / recent.length).toFixed(1));
+  const currentTotal = Number((avgEng + avgReas + avgGk).toFixed(1));
+
+  const scaleLow = targetLow / 180;
+  const scaleHigh = targetHigh / 190;
+  const rawSections: {
+    key: 'eng' | 'reas' | 'gk';
+    label: string;
+    maxMarks: number;
+    currentAvg: number;
+    t180: number;
+    t190: number;
+  }[] = [
+    { key: 'eng', label: 'English', maxMarks: 100, currentAvg: avgEng, t180: Math.min(100, Math.round(92 * scaleLow)), t190: Math.min(100, Math.round(96 * scaleHigh)) },
+    { key: 'reas', label: 'Reasoning', maxMarks: 50, currentAvg: avgReas, t180: Math.min(50, Math.round(48 * scaleLow)), t190: Math.min(50, Math.round(49 * scaleHigh)) },
+    { key: 'gk', label: 'GK / GA', maxMarks: 50, currentAvg: avgGk, t180: Math.min(50, Math.round(40 * scaleLow)), t190: Math.min(50, Math.round(45 * scaleHigh)) },
+  ];
+
+  const sections: ScoreGapSection[] = rawSections.map((r) => ({
+    key: r.key,
+    label: r.label,
+    maxMarks: r.maxMarks,
+    currentAvg: r.currentAvg,
+    target180: r.t180,
+    target190: r.t190,
+    gap180: Number(Math.max(0, r.t180 - r.currentAvg).toFixed(1)),
+    gap190: Number(Math.max(0, r.t190 - r.currentAvg).toFixed(1)),
+    pctOf180: r.t180 > 0 ? Math.min(100, Math.round((r.currentAvg / r.t180) * 100)) : 100,
+  }));
+
+  const topFocusSection = [...sections].sort((a, b) => b.gap180 - a.gap180)[0];
+  const gapToLow = Number(Math.max(0, targetLow - currentTotal).toFixed(1));
+  const gapToHigh = Number(Math.max(0, targetHigh - currentTotal).toFixed(1));
+
+  let trendPerMock: number | null = null;
+  let estMocksToLow: number | null = null;
+  if (recent.length >= 2) {
+    const first = Number(recent[0].total) || 0;
+    const last = Number(recent[recent.length - 1].total) || 0;
+    trendPerMock = Number(((last - first) / (recent.length - 1)).toFixed(1));
+    if (gapToLow === 0) {
+      estMocksToLow = 0;
+    } else if (trendPerMock > 0.2) {
+      estMocksToLow = Math.ceil(gapToLow / trendPerMock);
+    }
+  }
+
+  return {
+    usingBaseline,
+    sampleCount: recent.length,
+    currentTotal,
+    targetLow,
+    targetHigh,
+    gapToLow,
+    gapToHigh,
+    sections,
+    topFocusSection,
+    trendPerMock,
+    estMocksToLow,
+  };
+}
+
+export interface StenoAttendanceStats {
+  monthKey: string;
+  attended: number;
+  missed: number;
+  totalLogged: number;
+  ratePct: number;
+  streak: number;
+  todayEntry: StenoClassCheckIn | null;
+}
+
+/**
+ * Computes monthly attendance metrics and current consecutive attended streak
+ * for the 08:00–11:00 AM Mon–Fri Offline Stenography Class.
+ */
+export function computeStenoAttendanceStats(
+  entries: StenoClassCheckIn[] | undefined,
+  referenceDate: string
+): StenoAttendanceStats {
+  const list = Array.isArray(entries) ? entries.filter((e) => e && /^\d{4}-\d{2}-\d{2}$/.test(e.date)) : [];
+  const byDate = new Map<string, StenoClassCheckIn>();
+  for (const e of list) {
+    byDate.set(e.date, e);
+  }
+  const monthKey = (referenceDate || '').slice(0, 7);
+  let attended = 0;
+  let missed = 0;
+  for (const e of byDate.values()) {
+    if (e.date.startsWith(monthKey)) {
+      if (e.status === 'attended') attended += 1;
+      else if (e.status === 'missed') missed += 1;
+    }
+  }
+  const totalLogged = attended + missed;
+  const ratePct = totalLogged > 0 ? Math.round((attended / totalLogged) * 100) : 0;
+
+  const sortedDates = Array.from(byDate.keys()).sort((a, b) => b.localeCompare(a));
+  let streak = 0;
+  for (const d of sortedDates) {
+    if (d > referenceDate) continue;
+    const item = byDate.get(d);
+    if (item?.status === 'attended') streak += 1;
+    else break;
+  }
+
+  return {
+    monthKey,
+    attended,
+    missed,
+    totalLogged,
+    ratePct,
+    streak,
+    todayEntry: byDate.get(referenceDate) || null,
+  };
+}
+
+export interface MonthlyConsistencyCardData {
+  monthKey: string;
+  hoursStudied: number;
+  tasksCompleted: number;
+  tasksTotal: number;
+  completionRate: number;
+  stenoAttended: number;
+  stenoTotal: number;
+  stenoRatePct: number | null;
+  mockCount: number;
+  mockStartScore: number | null;
+  mockLatestScore: number | null;
+  mockJump: number | null;
+  currentStreak: number;
+  topSubject: string;
+}
+
+/**
+ * Pure aggregator for the Shareable Monthly Consistency Card (hours studied,
+ * task execution %, Mon–Fri 08:00–11:00 AM steno attendance %, full mock jump,
+ * current streak, and top subject).
+ */
+export function computeMonthlyConsistencyCard(
+  tasks: DailyTask[],
+  extras: StudyHubExtras,
+  monthKey: string,
+  currentStreak: number
+): MonthlyConsistencyCardData {
+  const safeMonth = /^\d{4}-\d{2}$/.test(monthKey) ? monthKey : new Date().toISOString().slice(0, 7);
+  const monthTasks = (Array.isArray(tasks) ? tasks : []).filter(
+    (t) => t && typeof t.date === 'string' && t.date.startsWith(safeMonth)
+  );
+  let totalMins = 0;
+  let tasksCompleted = 0;
+  const minsBySubject = new Map<string, number>();
+
+  for (const t of monthTasks) {
+    if (t.status === 'Completed') {
+      tasksCompleted += 1;
+      const dur = Math.max(0, timeToMinutes(t.endTime) - timeToMinutes(t.startTime));
+      totalMins += dur;
+      const subj = (t.subject || 'General').trim();
+      minsBySubject.set(subj, (minsBySubject.get(subj) || 0) + dur);
+    }
+  }
+
+  let topSubject = '—';
+  let topMins = -1;
+  for (const [subj, mins] of minsBySubject.entries()) {
+    if (mins > topMins) {
+      topMins = mins;
+      topSubject = subj;
+    }
+  }
+
+  const steno = computeStenoAttendanceStats(extras.stenoAttendance, `${safeMonth}-31`);
+  const stenoRatePct = steno.totalLogged > 0 ? steno.ratePct : null;
+
+  const fullMocks = (Array.isArray(extras.mockLogs) ? extras.mockLogs : [])
+    .filter((m) => m && m.testKind !== 'sectional' && typeof m.date === 'string' && m.date.startsWith(safeMonth))
+    .sort((a, b) => a.date.localeCompare(b.date));
+
+  const mockCount = fullMocks.length;
+  const mockStartScore = mockCount > 0 ? Number(fullMocks[0].total) || 0 : null;
+  const mockLatestScore = mockCount > 0 ? Number(fullMocks[mockCount - 1].total) || 0 : null;
+  const mockJump =
+    mockCount >= 2 && mockStartScore !== null && mockLatestScore !== null
+      ? Number((mockLatestScore - mockStartScore).toFixed(1))
+      : null;
+
+  const tasksTotal = monthTasks.length;
+  const completionRate = tasksTotal > 0 ? Math.round((tasksCompleted / tasksTotal) * 100) : 0;
+
+  return {
+    monthKey: safeMonth,
+    hoursStudied: Number((totalMins / 60).toFixed(1)),
+    tasksCompleted,
+    tasksTotal,
+    completionRate,
+    stenoAttended: steno.attended,
+    stenoTotal: steno.totalLogged,
+    stenoRatePct,
+    mockCount,
+    mockStartScore,
+    mockLatestScore,
+    mockJump,
+    currentStreak,
+    topSubject,
+  };
+}
+
+export interface ExamShiftBioClockState {
+  shiftStart: string;
+  shiftEnd: string;
+  displayWindow: string;
+  status: 'upcoming' | 'live' | 'done';
+  minsUntilStart: number;
+  minsRemaining: number;
+  message: string;
+}
+
+/**
+ * Evaluates whether the current local clock time is before, inside, or after
+ * the user's target exam shift window so mocks happen at peak bio-clock hours.
+ */
+export function evaluateExamShiftBioClock(
+  nowHHMM: string,
+  shiftStart = '09:00',
+  shiftEnd = '11:00',
+  examTitle = ''
+): ExamShiftBioClockState {
+  const sMins = timeToMinutes(shiftStart);
+  const eRaw = timeToMinutes(shiftEnd);
+  const eMins = eRaw > sMins ? eRaw : Math.min(23 * 60 + 59, sMins + 120);
+  const nowMins = timeToMinutes(nowHHMM);
+  const displayWindow = `${formatTime12h(shiftStart)} – ${formatTime12h(shiftEnd)}`;
+  const prefix = examTitle ? `${examTitle} shift` : 'Target exam shift';
+
+  if (nowMins >= sMins && nowMins < eMins) {
+    const rem = eMins - nowMins;
+    return {
+      shiftStart,
+      shiftEnd,
+      displayWindow,
+      status: 'live',
+      minsUntilStart: 0,
+      minsRemaining: rem,
+      message: `Peak window LIVE now (${rem}m left) — best time to run your mock CBT!`,
+    };
+  }
+  if (nowMins < sMins) {
+    const wait = sMins - nowMins;
+    const h = Math.floor(wait / 60);
+    const m = wait % 60;
+    const waitLabel = h > 0 ? `${h}h ${m}m` : `${m}m`;
+    return {
+      shiftStart,
+      shiftEnd,
+      displayWindow,
+      status: 'upcoming',
+      minsUntilStart: wait,
+      minsRemaining: 0,
+      message: `${prefix} starts in ${waitLabel} (${displayWindow}).`,
+    };
+  }
+  return {
+    shiftStart,
+    shiftEnd,
+    displayWindow,
+    status: 'done',
+    minsUntilStart: 0,
+    minsRemaining: 0,
+    message: `Today's ${prefix} window (${displayWindow}) passed — schedule tomorrow's mock inside it.`,
+  };
+}
+
+export interface ExamFormAlertItem {
+  formId: string;
+  examName: string;
+  kind: 'deadline' | 'fee' | 'city' | 'admit-card';
+  severity: 'overdue' | 'urgent' | 'soon';
+  daysLeft: number;
+  targetDate: string;
+  message: string;
+}
+
+/**
+ * Generates actionable expiry & readiness alerts for exam application deadlines,
+ * pending fee receipts, city intimation slips, and admit cards within lead time.
+ */
+export function computeExamFormAlerts(
+  examForms: ExamFormEntry[] | undefined,
+  todayDate: string,
+  defaultLeadDays = 7
+): ExamFormAlertItem[] {
+  const list = Array.isArray(examForms) ? examForms : [];
+  const todayMs = new Date(`${todayDate}T12:00:00`).getTime();
+  if (Number.isNaN(todayMs)) return [];
+
+  const diffDays = (iso: string): number | null => {
+    if (!iso || !/^\d{4}-\d{2}-\d{2}$/.test(iso)) return null;
+    const ms = new Date(`${iso}T12:00:00`).getTime();
+    if (Number.isNaN(ms)) return null;
+    return Math.round((ms - todayMs) / 86400000);
+  };
+
+  const alerts: ExamFormAlertItem[] = [];
+  for (const f of list) {
+    if (!f) continue;
+    const lead = Math.max(1, Math.min(60, Number(f.leadDays) || defaultLeadDays));
+
+    const lastDays = diffDays(f.lastDate);
+    if (lastDays !== null && !f.applied && lastDays <= lead) {
+      alerts.push({
+        formId: f.id,
+        examName: f.examName,
+        kind: 'deadline',
+        severity: lastDays < 0 ? 'overdue' : lastDays <= 3 ? 'urgent' : 'soon',
+        daysLeft: lastDays,
+        targetDate: f.lastDate,
+        message:
+          lastDays < 0
+            ? `${f.examName}: application deadline passed ${Math.abs(lastDays)}d ago!`
+            : lastDays === 0
+              ? `${f.examName}: application closes TODAY!`
+              : `${f.examName}: apply within ${lastDays}d (${f.lastDate}).`,
+      });
+    }
+
+    if (lastDays !== null && f.applied && !f.feePaid && lastDays <= lead) {
+      alerts.push({
+        formId: f.id,
+        examName: f.examName,
+        kind: 'fee',
+        severity: lastDays < 0 ? 'overdue' : lastDays <= 3 ? 'urgent' : 'soon',
+        daysLeft: lastDays,
+        targetDate: f.lastDate,
+        message:
+          lastDays < 0
+            ? `${f.examName}: fee receipt still pending after deadline!`
+            : `${f.examName}: pay fee & save receipt (${lastDays}d left).`,
+      });
+    }
+
+    const exDays = f.examDate ? diffDays(f.examDate) : null;
+    if (exDays !== null && exDays >= 0 && exDays <= 14) {
+      if (!f.cityIntimationReady) {
+        alerts.push({
+          formId: f.id,
+          examName: f.examName,
+          kind: 'city',
+          severity: exDays <= 5 ? 'urgent' : 'soon',
+          daysLeft: exDays,
+          targetDate: f.examDate!,
+          message: `${f.examName}: check city intimation slip (exam in ${exDays}d).`,
+        });
+      }
+      if (!f.admitCardReady && exDays <= lead) {
+        alerts.push({
+          formId: f.id,
+          examName: f.examName,
+          kind: 'admit-card',
+          severity: exDays <= 3 ? 'urgent' : 'soon',
+          daysLeft: exDays,
+          targetDate: f.examDate!,
+          message:
+            exDays === 0
+              ? `${f.examName}: exam TODAY — confirm printed admit card!`
+              : `${f.examName}: print admit card (exam in ${exDays}d).`,
+        });
+      }
+    }
+  }
+
+  const rank: Record<ExamFormAlertItem['severity'], number> = {
+    overdue: 0,
+    urgent: 1,
+    soon: 2,
+  };
+  return alerts.sort((a, b) => rank[a.severity] - rank[b.severity] || a.daysLeft - b.daysLeft);
+}
 

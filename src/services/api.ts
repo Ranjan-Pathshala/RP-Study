@@ -38,15 +38,18 @@ export interface StudyGroupWithMembership extends StudyGroup {
 let memoryToken: string | null = null;
 let unauthorizedHandler: (() => void) | null = null;
 const REQUEST_TIMEOUT_MS = 20_000;
+const APPS_SCRIPT_TIMEOUT_MS = 35_000;
 const GET_CACHE_TTL_MS = 15_000;
 
 // Pure in-memory GET response cache & in-flight deduplication (zero browser storage).
 const memoryGetCache = new Map<string, { data: unknown; expiresAt: number }>();
 const inflightGetRequests = new Map<string, Promise<unknown>>();
+const inflightMutations = new Map<string, Promise<unknown>>();
 
 export function clearApiCache(): void {
   memoryGetCache.clear();
   inflightGetRequests.clear();
+  inflightMutations.clear();
 }
 
 const APPS_SCRIPT_ENDPOINT = (() => {
@@ -110,6 +113,21 @@ async function apiRequest<T>(path: string, options: RequestInit = {}): Promise<T
     !options.signal &&
     (path === '/api/workspace' || path.startsWith('/api/groups'));
 
+  const isDeduplicableMutation =
+    method !== 'GET' &&
+    !options.signal &&
+    (options.body === undefined || options.body === null || typeof options.body === 'string');
+  const mutationKey = isDeduplicableMutation
+    ? `${method}:${path}:${typeof options.body === 'string' ? options.body : ''}`
+    : '';
+
+  if (isDeduplicableMutation) {
+    const pendingMutation = inflightMutations.get(mutationKey);
+    if (pendingMutation) {
+      return pendingMutation as Promise<T>;
+    }
+  }
+
   if (method !== 'GET') {
     memoryGetCache.clear();
   }
@@ -126,8 +144,20 @@ async function apiRequest<T>(path: string, options: RequestInit = {}): Promise<T
   }
 
   const exec = (async (): Promise<T> => {
+    // Give a clear error on static GitHub Pages hosts if VITE_APPS_SCRIPT_URL was not configured during build.
+    if (
+      !APPS_SCRIPT_ENDPOINT &&
+      typeof window !== 'undefined' &&
+      /\.github\.io$/i.test(window.location.hostname)
+    ) {
+      throw new Error(
+        'Backend URL is missing. Add VITE_APPS_SCRIPT_URL under GitHub Settings -> Secrets and variables -> Actions -> Variables, then re-run Deploy.'
+      );
+    }
+
     const controller = new AbortController();
-    const timeoutId = window.setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+    const timeoutMs = APPS_SCRIPT_ENDPOINT ? APPS_SCRIPT_TIMEOUT_MS : REQUEST_TIMEOUT_MS;
+    const timeoutId = window.setTimeout(() => controller.abort(), timeoutMs);
 
     let res: Response;
     try {
@@ -175,15 +205,55 @@ async function apiRequest<T>(path: string, options: RequestInit = {}): Promise<T
       window.clearTimeout(timeoutId);
     }
 
-    const data = await res.json().catch(() => ({}));
-    const logicalStatus =
-      typeof data?.status === 'number' && APPS_SCRIPT_ENDPOINT ? data.status : res.status;
+    const rawText = await res.text().catch(() => '');
+    let data: Record<string, unknown> = {};
+    let parsedOk = false;
+    if (rawText.trim()) {
+      try {
+        const parsed = JSON.parse(rawText);
+        if (parsed && typeof parsed === 'object') {
+          data = parsed as Record<string, unknown>;
+          parsedOk = true;
+        }
+      } catch {
+        parsedOk = false;
+      }
+    }
 
-    if (!res.ok || (APPS_SCRIPT_ENDPOINT && (logicalStatus >= 400 || data?.error))) {
+    if (!parsedOk) {
+      if (APPS_SCRIPT_ENDPOINT) {
+        throw new Error(
+          'Backend returned an unexpected response. Confirm your Google Apps Script Web App URL ends with /exec and Access is set to Anyone.'
+        );
+      }
+      if (!res.ok) {
+        throw new Error(`Request failed (${res.status}). Please retry.`);
+      }
+      throw new Error('Server returned an unexpected response. Please retry.');
+    }
+
+    const logicalStatus =
+      typeof data.status === 'number' && APPS_SCRIPT_ENDPOINT ? data.status : res.status;
+
+    if (!res.ok || (APPS_SCRIPT_ENDPOINT && (logicalStatus >= 400 || Boolean(data.error)))) {
       if (logicalStatus === 401 && memoryToken && unauthorizedHandler) {
         unauthorizedHandler();
       }
-      throw new Error(data.error || `Request failed (${logicalStatus})`);
+      throw new Error(
+        typeof data.error === 'string' && data.error
+          ? data.error
+          : `Request failed (${logicalStatus})`
+      );
+    }
+
+    // Normalize workspace shapes so partial or older sheet rows never crash UI views.
+    if (path === '/api/workspace') {
+      data = normalizeWorkspacePayload(data) as unknown as Record<string, unknown>;
+    } else if (data.workspace && typeof data.workspace === 'object') {
+      data = {
+        ...data,
+        workspace: normalizeWorkspacePayload(data.workspace as Record<string, unknown>),
+      };
     }
 
     if (isCacheableGet) {
@@ -204,7 +274,80 @@ async function apiRequest<T>(path: string, options: RequestInit = {}): Promise<T
     });
   }
 
+  if (isDeduplicableMutation) {
+    inflightMutations.set(mutationKey, exec);
+    exec.finally(() => {
+      if (inflightMutations.get(mutationKey) === exec) {
+        inflightMutations.delete(mutationKey);
+      }
+    });
+  }
+
   return exec;
+}
+
+function normalizeWorkspacePayload(raw: Record<string, unknown>): WorkspacePayload {
+  const rawExtras =
+    raw.extras && typeof raw.extras === 'object'
+      ? (raw.extras as Record<string, unknown>)
+      : {};
+  const arr = <T,>(v: unknown): T[] => (Array.isArray(v) ? (v as T[]) : []);
+  const obj = <T extends Record<string, unknown>>(v: unknown): T =>
+    v && typeof v === 'object' && !Array.isArray(v) ? (v as T) : ({} as T);
+
+  return {
+    tasks: arr(raw.tasks),
+    masterSlots: arr(raw.masterSlots),
+    reflections: arr(raw.reflections),
+    flashcards: arr(raw.flashcards),
+    exams: arr(raw.exams),
+    milestones: arr(raw.milestones),
+    scratchpad: typeof raw.scratchpad === 'string' ? raw.scratchpad : '',
+    gkProgress: obj(raw.gkProgress),
+    activePresetId: typeof raw.activePresetId === 'string' ? raw.activePresetId : null,
+    pinnedExamTitle: typeof raw.pinnedExamTitle === 'string' ? raw.pinnedExamTitle : '',
+    extras: {
+      ...(rawExtras as unknown as StudyHubExtras),
+      frozenDates: arr(rawExtras.frozenDates),
+      mockLogs: arr(rawExtras.mockLogs),
+      rpSkillLogs: arr(rawExtras.rpSkillLogs),
+      reasoningSinks: arr(rawExtras.reasoningSinks),
+      wrongSnippets: arr(rawExtras.wrongSnippets),
+      essays: arr(rawExtras.essays),
+      editorials: arr(rawExtras.editorials),
+      translations: arr(rawExtras.translations),
+      formattingAudits: arr(rawExtras.formattingAudits),
+      judgments: arr(rawExtras.judgments),
+      examForms: arr(rawExtras.examForms),
+      pitmanDrills: arr(rawExtras.pitmanDrills),
+      essayQuotes: arr(rawExtras.essayQuotes),
+      holidayDates: arr(rawExtras.holidayDates),
+      passageTracker: arr(rawExtras.passageTracker),
+      legalPhrasebook: arr(rawExtras.legalPhrasebook),
+      syllabusCustomTopics: arr(rawExtras.syllabusCustomTopics),
+      goalPlans: arr(rawExtras.goalPlans),
+      customCases: arr(rawExtras.customCases),
+      pyqWeeklyLogs: arr(rawExtras.pyqWeeklyLogs),
+      customPyqShifts: arr(rawExtras.customPyqShifts),
+      stenoAttendance: arr(rawExtras.stenoAttendance),
+      drillCounters: obj(rawExtras.drillCounters),
+      importedSlotSignatures: obj(rawExtras.importedSlotSignatures),
+      examBagChecklists: obj(rawExtras.examBagChecklists),
+      essayRubrics: obj(rawExtras.essayRubrics),
+      partnerByGroup: obj(rawExtras.partnerByGroup),
+      savedCaseRoutines: obj(rawExtras.savedCaseRoutines),
+      grammarErrorTally: obj(rawExtras.grammarErrorTally),
+      pyqMastered: obj(rawExtras.pyqMastered),
+      syllabusProgress: obj(rawExtras.syllabusProgress),
+      pyqProgress: obj(rawExtras.pyqProgress),
+      pyqPystProgress: obj(rawExtras.pyqPystProgress),
+      pyqPystAccuracy: obj(rawExtras.pyqPystAccuracy),
+      pyqPyctProgress: obj(rawExtras.pyqPyctProgress),
+      pyqMatrixProgress: obj(rawExtras.pyqMatrixProgress),
+      dailyStartTimes: obj(rawExtras.dailyStartTimes),
+      weeklySubjectTargets: obj(rawExtras.weeklySubjectTargets),
+    },
+  };
 }
 
 export const authApi = {
@@ -312,9 +455,11 @@ export const workspaceApi = {
     sourceDate: string;
     targetDate: string;
     preferredStart?: string;
+    includeAllPrevious?: boolean;
   }) {
     return apiRequest<{
       movedCount: number;
+      fromDates?: string[];
       targetDate: string;
       summary: string;
       canUndo?: boolean;
@@ -682,6 +827,42 @@ export const groupsApi = {
       }
     );
   },
+  setDailyChallenge(
+    groupId: string,
+    payload: { title: string; date: string; targetType: 'pyq' | 'mock' | 'custom'; maxScore: number }
+  ) {
+    return apiRequest<{ group: StudyGroupWithMembership }>(
+      `/api/groups/${groupId}/daily-challenge`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+  submitDailyChallenge(
+    groupId: string,
+    payload: { completed: boolean; score?: number; note?: string }
+  ) {
+    return apiRequest<{ group: StudyGroupWithMembership }>(
+      `/api/groups/${groupId}/daily-challenge/submit`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+  submitShiftComparison(
+    groupId: string,
+    payload: { shiftLabel: string; eng: number; reas: number; gk: number }
+  ) {
+    return apiRequest<{ group: StudyGroupWithMembership }>(
+      `/api/groups/${groupId}/shift-comparisons`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    );
+  },
   addResource(groupId: string, payload: { title: string; url: string; category: string }) {
     return apiRequest<{ group: StudyGroupWithMembership }>(`/api/groups/${groupId}/resources`, {
       method: 'POST',
@@ -789,6 +970,16 @@ export const groupsApi = {
     return apiRequest<{ group: StudyGroupWithMembership }>(`/api/groups/${groupId}/meet-link`, {
       method: 'PUT',
       body: JSON.stringify({ meetLink }),
+    });
+  },
+  leaveGroup(groupId: string) {
+    return apiRequest<{ ok: boolean }>(`/api/groups/${groupId}/leave`, {
+      method: 'POST',
+    });
+  },
+  deleteGroup(groupId: string) {
+    return apiRequest<{ ok: boolean }>(`/api/groups/${groupId}`, {
+      method: 'DELETE',
     });
   },
 };

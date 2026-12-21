@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import type { DailyTask } from '../types/study';
 import { GK_30_DAY_CHECKLIST, PDF_ROUTINE_PRESETS } from '../data/pdfRoutines';
 import {
   addDaysISO,
   buildGoalRangeTasks,
   buildMultiSubjectGoalPlans,
+  buildSundayCatchUpPlan,
+  carryAllOverdueTasks,
   carryUnfinishedTasks,
   cleanTimeDisplay,
   compressToEmergencyDay,
@@ -32,10 +35,14 @@ import {
   calculateShorthandAccuracy,
   calculateTypingNetWpm,
   computeExamDayMode,
+  computeExamFormAlerts,
+  computeMonthlyConsistencyCard,
   computePracticeSplit,
   computePreExamTaper,
+  computeScoreGapForecast,
   computeSleepCorrelation,
   computeSm2NextReview,
+  computeStenoAttendanceStats,
   computeSyllabusProgress,
   computeWeeklySubjectHours,
   computeWeeklySummary,
@@ -44,7 +51,9 @@ import {
   createDefaultExtras,
   detectExternalLauncher,
   detectForgottenSubjects,
+  detectTaskResultKind,
   evaluateEssayStructure,
+  evaluateExamShiftBioClock,
   evaluateGuessExpectation,
   filterTasksDirectory,
   formatWhatsAppSchedule,
@@ -1243,6 +1252,392 @@ test('v15 Goal Auto-Fit attaches inside existing subject time slots (0 new slots
   assert.equal(sunStart.tasks[0].date, '2026-12-14'); // Skipped Sunday Rest Day -> Monday!
   assert.equal(sunStart.tasks[0].startTime, '06:15');
 });
+
+test('v16 Auto-rollover shifts all unfinished previous-day tasks forward until done and detectTaskResultKind classifies mocks/skills cleanly', () => {
+  const sample: DailyTask[] = [
+    {
+      id: 't-old-done',
+      date: '2026-12-18',
+      startTime: '08:00',
+      endTime: '09:00',
+      subject: 'English',
+      taskName: 'Old completed vocab',
+      priority: 'Q2',
+      status: 'Completed',
+      notes: '',
+      refLink: '',
+    },
+    {
+      id: 't-old-pending',
+      date: '2026-12-18',
+      startTime: '09:00',
+      endTime: '10:00',
+      subject: 'GK & GS',
+      taskName: 'Day 09 Polity',
+      priority: 'Q1',
+      status: 'Pending',
+      notes: '',
+      refLink: '',
+    },
+    {
+      id: 't-yest-ip',
+      date: '2026-12-19',
+      startTime: '11:00',
+      endTime: '12:00',
+      subject: 'Shorthand',
+      taskName: 'Dictation 100 WPM',
+      priority: 'Q1',
+      status: 'In Progress',
+      notes: '',
+      refLink: '',
+    },
+    {
+      id: 't-today-busy',
+      date: '2026-12-20',
+      startTime: '09:00',
+      endTime: '10:00',
+      subject: 'Mock CBT',
+      taskName: 'Full 2-Hour Mock CBT',
+      priority: 'Q1',
+      status: 'Pending',
+      notes: '',
+      refLink: '',
+    },
+  ];
+
+  // First rollover moves 2 overdue unfinished tasks to 2026-12-20 without conflicting with 09:00–10:00
+  const rolled = carryAllOverdueTasks(sample, '2026-12-20');
+  assert.equal(rolled.movedCount, 2);
+  assert.deepEqual(rolled.fromDates, ['2026-12-18', '2026-12-19']);
+  assert.equal(rolled.tasks.find((t) => t.id === 't-old-done')?.date, '2026-12-18');
+  const movedOld = rolled.tasks.find((t) => t.id === 't-old-pending')!;
+  const movedYest = rolled.tasks.find((t) => t.id === 't-yest-ip')!;
+  assert.equal(movedOld.date, '2026-12-20');
+  assert.equal(movedYest.date, '2026-12-20');
+  assert.equal(movedYest.status, 'In Progress');
+  assert.ok(movedOld.notes.includes('[Carried from 2026-12-18]'));
+  assert.ok(movedYest.notes.includes('[Carried from 2026-12-19]'));
+  assert.equal(
+    hasTimeConflict(
+      rolled.tasks.filter((t) => t.date === '2026-12-20' && t.id !== movedOld.id),
+      movedOld.startTime,
+      movedOld.endTime
+    ).conflict,
+    false
+  );
+
+  // Idempotent on same day
+  const second = carryAllOverdueTasks(rolled.tasks, '2026-12-20');
+  assert.equal(second.movedCount, 0);
+
+  // Rolls forward again on next day if still unfinished, without duplicating [Carried from] tag
+  const nextDay = carryAllOverdueTasks(rolled.tasks, '2026-12-21');
+  assert.equal(nextDay.movedCount, 3);
+  const oldOnNext = nextDay.tasks.find((t) => t.id === 't-old-pending')!;
+  assert.equal(oldOnNext.date, '2026-12-21');
+  assert.equal((oldOnNext.notes.match(/\[Carried from/g) || []).length, 1);
+
+  // detectTaskResultKind classifications
+  assert.equal(detectTaskResultKind({ subject: 'Mock CBT', taskName: 'Full 2-Hour Mock CBT', refLink: '' }), 'mock');
+  assert.equal(detectTaskResultKind({ subject: 'Testbook', taskName: 'SSC Steno Sectional Test', refLink: '' }), 'mock');
+  assert.equal(detectTaskResultKind({ subject: 'Shorthand', taskName: 'Unseen Legal Dictation 100 WPM', refLink: '' }), 'skill');
+  assert.equal(detectTaskResultKind({ subject: 'Typing', taskName: '45 WPM English Typing Sprint', refLink: '' }), 'skill');
+  assert.equal(detectTaskResultKind({ subject: 'Audit', taskName: 'Deep Mock Analysis & Mistake Log', refLink: '' }), null);
+  assert.equal(detectTaskResultKind({ subject: '30-Day GK', taskName: 'Polity Preamble', refLink: '' }), null);
+});
+
+test('v17 Mixed-section PYQ linkedTracker.sections auto-ticks chosen sections and marks full only when all 3 are ticked', () => {
+  const shift = ALL_PYQ_SHIFTS.find((s) => s.part === 'steno')!;
+  const baseExtras = createDefaultExtras();
+
+  // Completing English + GA mix ticks only english & ga, keeping reasoning & full false
+  const mixRes = autoSyncCompletedTask(
+    {
+      id: 't-mix-eng-ga',
+      date: '2026-12-21',
+      startTime: '10:00',
+      endTime: '11:15',
+      subject: 'CBT Mock',
+      taskName: `${shift.exam} ${shift.examDate} ${shift.shift} (Eng + GK Mix)`,
+      status: 'Completed',
+      notes: '',
+      priority: 'Q1',
+      refLink: '',
+      linkedTracker: {
+        kind: 'pyq-shift',
+        id: shift.id,
+        sections: ['english', 'ga'],
+      },
+    },
+    {},
+    baseExtras,
+    'ssc-steno'
+  );
+  const afterMix = mixRes.extrasPatch.pyqProgress?.[shift.id];
+  assert.equal(afterMix?.english, true);
+  assert.equal(afterMix?.ga, true);
+  assert.equal(afterMix?.reasoning, false);
+  assert.equal(afterMix?.full, false);
+
+  // Adding the remaining Reasoning section flips full to true automatically
+  const finishRes = autoSyncCompletedTask(
+    {
+      id: 't-reas',
+      date: '2026-12-21',
+      startTime: '11:30',
+      endTime: '12:05',
+      subject: 'Reasoning',
+      taskName: `${shift.exam} ${shift.examDate} ${shift.shift} Reasoning`,
+      status: 'Completed',
+      notes: '',
+      priority: 'Q1',
+      refLink: '',
+      linkedTracker: {
+        kind: 'pyq-shift',
+        id: shift.id,
+        sections: ['reasoning'],
+      },
+    },
+    {},
+    { ...baseExtras, pyqProgress: mixRes.extrasPatch.pyqProgress },
+    'ssc-steno'
+  );
+  const afterAll = finishRes.extrasPatch.pyqProgress?.[shift.id];
+  assert.equal(afterAll?.english, true);
+  assert.equal(afterAll?.reasoning, true);
+  assert.equal(afterAll?.ga, true);
+  assert.equal(afterAll?.full, true);
+});
+
+test('v18 Expanded 2016–2026 SSC PYQ catalog, 08:00–11:00 AM Offline Stenography Class (Mon–Fri), 11:00–12:00 PM Shorthand Session 1, and Sunday Catch-Up Buffer across Cases 1–4', () => {
+  // Verify newly added real SSC exam dates across 2016–2026
+  const hasExamDate = (match: string) =>
+    ALL_PYQ_SHIFTS.some((s) => `${s.exam} ${s.examDate}`.includes(match));
+
+  assert.ok(hasExamDate('09 Aug 2025'), 'SSC Steno 09 Aug 2025 missing');
+  assert.ok(hasExamDate('11 Aug 2025'), 'SSC Steno 11 Aug 2025 missing');
+  assert.ok(hasExamDate('14 Oct 2025'), 'SSC CGL Re-exam 14 Oct 2025 missing');
+  assert.ok(hasExamDate('27 Aug – 11 Sep 2016'), 'SSC CGL 2016 missing');
+  assert.ok(hasExamDate('21 Dec 2026'), 'SSC CHSL 21 Dec 2026 missing');
+  assert.ok(hasExamDate('07 Jan – 08 Feb 2017'), 'SSC CHSL 2016 cycle missing');
+  assert.ok(hasExamDate('Selection Post Phase-VI'), 'Selection Post Phase-VI missing');
+  assert.ok(hasExamDate('SSC GD Constable'), 'SSC GD Constable missing');
+  assert.ok(hasExamDate('SSC JE Paper-1'), 'SSC JE Paper-1 missing');
+  assert.ok(hasExamDate('SSC JHT Paper-1'), 'SSC JHT Paper-1 missing');
+
+  // Verify 08:00–11:00 AM is Offline Stenography Class (Mon–Fri ONLY), 11:00–12:00 PM is Shorthand Session 1 + Saturday Mock, and Sunday has Buffer
+  for (const preset of PDF_ROUTINE_PRESETS) {
+    const slot08 = preset.rows.find((r) => r.startTime === '08:00' && r.endTime === '11:00');
+    assert.ok(slot08, `${preset.id} missing 08:00–11:00 slot`);
+    assert.equal(slot08.weekdaySubject, 'Shorthand');
+    assert.ok(/Offline Stenography Class/i.test(slot08.weekdayTask));
+    assert.ok(!/Offline (Typing|Stenography) Class/i.test(slot08.saturdayTask));
+
+    const slot11 = preset.rows.find((r) => r.startTime === '11:00' && r.endTime === '12:00');
+    assert.ok(slot11, `${preset.id} missing 11:00–12:00 slot`);
+    assert.equal(slot11.weekdaySubject, 'Shorthand');
+    assert.ok(/Shorthand Session 1/i.test(slot11.weekdayTask));
+    assert.equal(slot11.saturdaySubject, 'Shorthand');
+    assert.ok(!/Offline (Typing|Stenography) Class/i.test(slot11.saturdayTask));
+
+    const hasSundayBuffer = preset.rows.some((r) => r.sundaySubject === 'Buffer');
+    assert.ok(hasSundayBuffer, `${preset.id} missing Sunday Catch-Up Buffer`);
+  }
+
+  // Verify default extras initializes pyqWeeklyLogs & customPyqShifts as arrays
+  const defaults = createDefaultExtras();
+  assert.equal(Array.isArray(defaults.pyqWeeklyLogs), true);
+  assert.equal(Array.isArray(defaults.customPyqShifts), true);
+  assert.equal(defaults.autoCarryOverdue, true);
+  assert.equal(Array.isArray(defaults.stenoAttendance), true);
+});
+
+test('v19 180–190 Gap Forecast, Steno Attendance stats, and Smart Sunday Catch-Up Planner', () => {
+  // 1) Baseline forecast when no full mocks are logged (ignores sectional mocks)
+  const baseline = computeScoreGapForecast([
+    {
+      id: 'sec-1',
+      date: '2026-12-18',
+      title: 'English Sectional',
+      eng: 88,
+      reas: 0,
+      gk: 0,
+      total: 88,
+      percentile: 92,
+      wrongCount: 10,
+      guessedCount: 2,
+      negativePerWrong: 0.25,
+      mistakes: { silly: 2, timePressure: 2, blindGuess: 2, conceptGap: 4 },
+      weakTopics: [],
+      testKind: 'sectional',
+      sectionKey: 'english',
+    },
+  ]);
+  assert.equal(baseline.usingBaseline, true);
+  assert.equal(baseline.currentTotal, 140);
+  assert.equal(baseline.gapToLow, 40);
+  assert.equal(baseline.gapToHigh, 50);
+  assert.equal(baseline.topFocusSection.key, 'gk');
+  assert.equal(baseline.trendPerMock, null);
+
+  // 2) Full mock forecast calculates averages, gaps, trend, and estimated mocks to 180
+  const baseMockFields = {
+    percentile: 85,
+    negativePerWrong: 0.25,
+    mistakes: { silly: 2, timePressure: 2, blindGuess: 2, conceptGap: 6 },
+    weakTopics: [] as string[],
+  };
+  const forecast = computeScoreGapForecast([
+    { id: 'm1', date: '2026-12-01', title: 'M1', eng: 80, reas: 42, gk: 22, total: 144, wrongCount: 16, guessedCount: 4, ...baseMockFields },
+    { id: 'm2', date: '2026-12-08', title: 'M2', eng: 84, reas: 44, gk: 26, total: 154, wrongCount: 14, guessedCount: 3, ...baseMockFields },
+    { id: 'm3', date: '2026-12-15', title: 'M3', eng: 88, reas: 46, gk: 30, total: 164, wrongCount: 12, guessedCount: 2, ...baseMockFields },
+  ]);
+  assert.equal(forecast.usingBaseline, false);
+  assert.equal(forecast.sampleCount, 3);
+  assert.equal(forecast.currentTotal, 154);
+  assert.equal(forecast.gapToLow, 26);
+  assert.equal(forecast.gapToHigh, 36);
+  assert.equal(forecast.topFocusSection.key, 'gk');
+  assert.equal(forecast.trendPerMock, 10);
+  assert.equal(forecast.estMocksToLow, 3);
+
+  // 3) Steno Attendance monthly stats, ratePct, streak, and todayEntry
+  const ts = '2026-12-18T06:00:00.000Z';
+  const att = computeStenoAttendanceStats(
+    [
+      { date: '2026-11-30', status: 'attended', updatedAt: ts },
+      { date: '2026-12-14', status: 'attended', updatedAt: ts },
+      { date: '2026-12-15', status: 'missed', updatedAt: ts },
+      { date: '2026-12-16', status: 'attended', updatedAt: ts },
+      { date: '2026-12-17', status: 'attended', updatedAt: ts },
+      { date: '2026-12-18', status: 'attended', topic: 'Kailash Chandra Vol 4', updatedAt: ts },
+    ],
+    '2026-12-18'
+  );
+  assert.equal(att.monthKey, '2026-12');
+  assert.equal(att.attended, 4);
+  assert.equal(att.missed, 1);
+  assert.equal(att.totalLogged, 5);
+  assert.equal(att.ratePct, 80);
+  assert.equal(att.streak, 3);
+  assert.equal(att.todayEntry?.topic, 'Kailash Chandra Vol 4');
+
+  // 4) Smart Sunday Catch-Up Planner ranks Q1 before Q2/Q3, skips completed & older weeks, checks GK & PYQ
+  const sampleTasks: DailyTask[] = [
+    { id: 'c-old', date: '2026-12-10', startTime: '09:00', endTime: '10:00', subject: 'GK', taskName: 'Prev week', status: 'Pending', notes: '', priority: 'Q1', refLink: '' },
+    { id: 'c-done', date: '2026-12-15', startTime: '09:00', endTime: '10:00', subject: 'Eng', taskName: 'Done', status: 'Completed', notes: '', priority: 'Q1', refLink: '' },
+    { id: 'c-q3', date: '2026-12-15', startTime: '10:00', endTime: '11:00', subject: 'Notes', taskName: 'Low Prio', status: 'Pending', notes: '', priority: 'Q3', refLink: '' },
+    { id: 'c-q1', date: '2026-12-17', startTime: '12:00', endTime: '13:00', subject: 'Mock', taskName: 'High Prio', status: 'Pending', notes: '', priority: 'Q1', refLink: '' },
+    { id: 'c-q2', date: '2026-12-16', startTime: '11:00', endTime: '12:00', subject: 'Reas', taskName: 'Med Prio', status: 'Pending', notes: '', priority: 'Q2', refLink: '' },
+    { id: 'c-sun', date: '2026-12-20', startTime: '10:00', endTime: '11:00', subject: 'Buffer', taskName: 'On Sunday', status: 'Pending', notes: '', priority: 'Q1', refLink: '' },
+  ];
+  const plan = buildSundayCatchUpPlan(
+    sampleTasks,
+    '2026-12-18', // Friday -> upcoming Sunday is 2026-12-20
+    { 1: { done: true }, 2: { done: true }, 3: { done: false } },
+    {
+      'shift-partial': { english: true, reasoning: false, ga: false, full: false },
+      'shift-done': { english: true, reasoning: true, ga: true, full: true },
+    }
+  );
+  assert.equal(plan.sundayDate, '2026-12-20');
+  assert.equal(plan.weekStart, '2026-12-14');
+  assert.equal(plan.totalPendingCount, 3);
+  assert.deepEqual(
+    plan.items.map((t) => t.id),
+    ['c-q1', 'c-q2', 'c-q3']
+  );
+  assert.equal(plan.nextGkDay, 3);
+  assert.equal(plan.pendingPyqCount, 1);
+});
+
+test('v20 Monthly Consistency Card, Exam Shift Bio-Clock, Exam Form Expiry Alerts, and PYQ Untouched High-Yield Spotter', async () => {
+  const { spotUntouchedHighYieldPyqs } = await import('../data/pyqCatalog');
+
+  // 1) Monthly Consistency Card aggregates month hours, completion %, steno rate, mock jump (ignoring sectionals), topSubject
+  const baseMock = {
+    percentile: 85,
+    wrongCount: 10,
+    guessedCount: 2,
+    negativePerWrong: 0.25,
+    mistakes: { silly: 2, timePressure: 2, blindGuess: 2, conceptGap: 4 },
+    weakTopics: [] as string[],
+  };
+  const extras = {
+    ...createDefaultExtras(),
+    stenoAttendance: [
+      { date: '2026-12-01', status: 'attended' as const, updatedAt: '2026-12-01T06:00:00Z' },
+      { date: '2026-12-02', status: 'missed' as const, updatedAt: '2026-12-02T06:00:00Z' },
+      { date: '2026-12-03', status: 'attended' as const, updatedAt: '2026-12-03T06:00:00Z' },
+      { date: '2026-11-30', status: 'attended' as const, updatedAt: '2026-11-30T06:00:00Z' },
+    ],
+    mockLogs: [
+      { id: 'm1', date: '2026-12-02', title: 'Full 1', eng: 75, reas: 40, gk: 25, total: 140, ...baseMock },
+      { id: 'sec', date: '2026-12-05', title: 'Eng Sec', eng: 90, reas: 0, gk: 0, total: 90, testKind: 'sectional' as const, sectionKey: 'english' as const, ...baseMock },
+      { id: 'm2', date: '2026-12-18', title: 'Full 2', eng: 85, reas: 44, gk: 31, total: 160, ...baseMock },
+    ],
+  };
+  const tasks: DailyTask[] = [
+    { id: 't1', date: '2026-12-04', startTime: '06:00', endTime: '08:00', subject: 'English', taskName: 'Vocab', status: 'Completed', notes: '', priority: 'Q1', refLink: '' },
+    { id: 't2', date: '2026-12-05', startTime: '09:00', endTime: '10:00', subject: 'Reasoning', taskName: 'Series', status: 'Completed', notes: '', priority: 'Q1', refLink: '' },
+    { id: 't3', date: '2026-12-06', startTime: '12:00', endTime: '13:00', subject: 'GK & GS', taskName: 'Polity', status: 'Pending', notes: '', priority: 'Q2', refLink: '' },
+    { id: 't4', date: '2026-11-29', startTime: '06:00', endTime: '09:00', subject: 'GK & GS', taskName: 'Old month', status: 'Completed', notes: '', priority: 'Q1', refLink: '' },
+  ];
+  const card = computeMonthlyConsistencyCard(tasks, extras, '2026-12', 6);
+  assert.equal(card.hoursStudied, 3);
+  assert.equal(card.tasksCompleted, 2);
+  assert.equal(card.tasksTotal, 3);
+  assert.equal(card.completionRate, 67);
+  assert.equal(card.stenoAttended, 2);
+  assert.equal(card.stenoTotal, 3);
+  assert.equal(card.stenoRatePct, 67);
+  assert.equal(card.mockCount, 2);
+  assert.equal(card.mockJump, 20);
+  assert.equal(card.currentStreak, 6);
+  assert.equal(card.topSubject, 'English');
+
+  // 2) Exam Shift Bio-Clock Alert states: upcoming, live, done
+  assert.equal(evaluateExamShiftBioClock('08:30', '09:00', '11:00', 'SSC Steno').status, 'upcoming');
+  assert.equal(evaluateExamShiftBioClock('09:45', '09:00', '11:00', 'SSC Steno').status, 'live');
+  assert.equal(evaluateExamShiftBioClock('12:00', '09:00', '11:00', 'SSC Steno').status, 'done');
+
+  // 3) Exam Form & Admit Card Expiry Alerts
+  const alerts = computeExamFormAlerts(
+    [
+      { id: 'f1', examName: 'SSC Steno', lastDate: '2026-12-10', applied: false, feePaid: false, admitCardReady: false, rollNumber: '', portalUrl: '' },
+      { id: 'f2', examName: 'SSC CHSL', lastDate: '2026-12-15', applied: true, feePaid: false, admitCardReady: false, rollNumber: '', portalUrl: '' },
+      { id: 'f3', examName: 'AHC PS', lastDate: '2026-11-01', examDate: '2026-12-16', leadDays: 7, applied: true, feePaid: true, cityIntimationReady: false, admitCardReady: false, rollNumber: '123', portalUrl: '' },
+      { id: 'f4', examName: 'Done Form', lastDate: '2026-12-12', examDate: '2026-12-16', applied: true, feePaid: true, cityIntimationReady: true, admitCardReady: true, rollNumber: '999', portalUrl: '' },
+    ],
+    '2026-12-12'
+  );
+  assert.ok(alerts.some((a) => a.formId === 'f1' && a.kind === 'deadline' && a.severity === 'overdue'));
+  assert.ok(alerts.some((a) => a.formId === 'f2' && a.kind === 'fee'));
+  assert.ok(alerts.some((a) => a.formId === 'f3' && a.kind === 'city'));
+  assert.ok(alerts.some((a) => a.formId === 'f3' && a.kind === 'admit-card'));
+  assert.equal(alerts.some((a) => a.formId === 'f4'), false);
+
+  // 4) PYQ Untouched High-Yield Spotter excludes full:true, boosts partial shifts, respects limit
+  const sampleShifts = [
+    { id: 's-done', part: 'steno' as const, year: '2026', exam: 'SSC Steno', examDate: '09 Sep 2026', shift: 'Shift 1', fullLabel: 'Full' },
+    { id: 's-untouched', part: 'steno' as const, year: '2026', exam: 'SSC Steno', examDate: '09 Sep 2026', shift: 'Shift 2', fullLabel: 'Full' },
+    { id: 's-partial', part: 'steno' as const, year: '2025', exam: 'SSC Steno', examDate: '06 Aug 2025', shift: 'Shift 1', fullLabel: 'Full' },
+    { id: 's-cgl', part: 'cgl' as const, year: '2025', exam: 'SSC CGL', examDate: '12 Sep 2025', shift: 'Shift 1', fullLabel: 'Full' },
+  ];
+  const spotted = spotUntouchedHighYieldPyqs(
+    sampleShifts,
+    {
+      's-done': { english: true, reasoning: true, ga: true, full: true },
+      's-partial': { english: true, reasoning: false, ga: false, full: false },
+    },
+    2
+  );
+  assert.equal(spotted.length, 2);
+  assert.equal(spotted[0].shift.id, 's-partial');
+  assert.equal(spotted[1].shift.id, 's-untouched');
+  assert.equal(spotted.some((s) => s.shift.id === 's-done'), false);
+});
+
 
 
 

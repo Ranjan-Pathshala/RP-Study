@@ -1,6 +1,7 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Award,
+  BarChart3,
   ExternalLink,
   FilePenLine,
   Flame,
@@ -38,6 +39,14 @@ export default function GroupExtrasPanel({
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
+  // Shared Daily Challenge for Study Groups
+  const [dcTitle, setDcTitle] = useState('');
+  const [dcType, setDcType] = useState<'pyq' | 'mock' | 'custom'>('pyq');
+  const [dcMax, setDcMax] = useState(200);
+  const [dcScore, setDcScore] = useState('');
+  const [dcNote, setDcNote] = useState('');
+  const [dcBusy, setDcBusy] = useState(false);
+
   // 18. Peer Essay & Letter Review Exchange
   const [essayType, setEssayType] = useState<'Essay' | 'Letter'>('Essay');
   const [essayTitle, setEssayTitle] = useState('');
@@ -56,18 +65,37 @@ export default function GroupExtrasPanel({
   const [travelShift, setTravelShift] = useState('Shift 1 (Morning)');
   const [travelDate, setTravelDate] = useState(todayDate);
 
+  // Group Same-Shift Comparison Matrix
+  const [cmpShift, setCmpShift] = useState('');
+  const [cmpEng, setCmpEng] = useState('');
+  const [cmpReas, setCmpReas] = useState('');
+  const [cmpGk, setCmpGk] = useState('');
+
+  // Duplicate-click lock & single-shot countdown chime guard
+  const actionLockRef = useRef(false);
+  const [actionBusy, setActionBusy] = useState(false);
+  const chimePlayedForIdRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    setTravelDate(todayDate);
+  }, [todayDate]);
+
   const countdownLeft = useMemo(() => {
     if (!group.dictationSync) return 0;
     return Math.max(0, Math.ceil((group.dictationSync.startsAt - nowMs) / 1000));
   }, [group.dictationSync, nowMs]);
 
   useEffect(() => {
-    if (!group.dictationSync || group.dictationSync.startsAt <= Date.now()) return;
+    const sync = group.dictationSync;
+    if (!sync || sync.startsAt <= Date.now()) return;
     const id = window.setInterval(() => {
       const t = Date.now();
       setNowMs(t);
-      if (t >= group.dictationSync!.startsAt) {
-        audioStudio.playChime();
+      if (t >= sync.startsAt) {
+        if (chimePlayedForIdRef.current !== sync.id) {
+          chimePlayedForIdRef.current = sync.id;
+          audioStudio.playChime();
+        }
         window.clearInterval(id);
       }
     }, 250);
@@ -93,7 +121,137 @@ export default function GroupExtrasPanel({
     return Array.from(map.values()).filter((v): v is NonNullable<typeof v> => Boolean(v));
   }, [group.travelTags]);
 
+  const dailyLeaderboard = useMemo(() => {
+    const subs = group.dailyChallenge?.submissions || [];
+    return [...subs].sort((a, b) => {
+      const scoreA = a.score !== undefined ? a.score : -1;
+      const scoreB = b.score !== undefined ? b.score : -1;
+      if (scoreA !== scoreB) return scoreB - scoreA;
+      if (a.completed !== b.completed) return a.completed ? -1 : 1;
+      return (a.submittedAt || '').localeCompare(b.submittedAt || '');
+    });
+  }, [group.dailyChallenge]);
+
+  const myDailySubmission = useMemo(
+    () => (group.dailyChallenge?.submissions || []).find((s) => s.userId === user.id) || null,
+    [group.dailyChallenge, user.id]
+  );
+
+  const handleSetDailyChallenge = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (dcBusy) return;
+    const clean = dcTitle.trim();
+    if (!clean) {
+      setErrorMsg('Enter a PYQ shift, mock name, or study task for today’s challenge.');
+      return;
+    }
+    setDcBusy(true);
+    setErrorMsg(null);
+    setStatusMsg(null);
+    try {
+      const res = await groupsApi.setDailyChallenge(group.id, {
+        title: clean,
+        date: todayDate,
+        targetType: dcType,
+        maxScore: Math.max(1, Math.min(500, Number(dcMax) || 200)),
+      });
+      onGroupUpdated(res.group);
+      setDcTitle('');
+      setStatusMsg('Shared daily challenge updated for your group!');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to set daily challenge.');
+    } finally {
+      setDcBusy(false);
+    }
+  };
+
+  const handleSubmitDailyChallenge = async (completed = true) => {
+    if (dcBusy) return;
+    setDcBusy(true);
+    setErrorMsg(null);
+    setStatusMsg(null);
+    try {
+      const hasScore = dcScore.trim() !== '';
+      const res = await groupsApi.submitDailyChallenge(group.id, {
+        completed,
+        score: hasScore ? Number(dcScore) : undefined,
+        note: dcNote.trim() || undefined,
+      });
+      onGroupUpdated(res.group);
+      setStatusMsg(completed ? 'Challenge completion logged to group board!' : 'Submission updated.');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to submit challenge progress.');
+    } finally {
+      setDcBusy(false);
+    }
+  };
+
+  const shiftComparisonGroups = useMemo(() => {
+    const map = new Map<string, NonNullable<typeof group.shiftComparisons>>();
+    for (const row of group.shiftComparisons || []) {
+      const key = row.shiftLabel.trim().toLowerCase();
+      if (!key) continue;
+      const list = map.get(key) || [];
+      list.push(row);
+      map.set(key, list);
+    }
+    return Array.from(map.values()).map((rows) => {
+      const sorted = [...rows].sort((a, b) => b.total - a.total);
+      const maxEng = Math.max(...sorted.map((r) => r.eng));
+      const maxReas = Math.max(...sorted.map((r) => r.reas));
+      const maxGk = Math.max(...sorted.map((r) => r.gk));
+      const maxTotal = Math.max(...sorted.map((r) => r.total));
+      return {
+        shiftLabel: sorted[0].shiftLabel,
+        rows: sorted,
+        maxEng,
+        maxReas,
+        maxGk,
+        maxTotal,
+      };
+    });
+  }, [group.shiftComparisons]);
+
+  const handleSubmitShiftComparison = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (actionLockRef.current) return;
+    const label = cmpShift.trim();
+    if (!label) {
+      setErrorMsg('Enter a PYQ shift name (e.g. SSC Steno 09 Sep 2026 Shift 1).');
+      return;
+    }
+    if (cmpEng.trim() === '' || cmpReas.trim() === '' || cmpGk.trim() === '') {
+      setErrorMsg('Enter Eng, Reas, and GK marks to add your row to the matrix.');
+      return;
+    }
+    actionLockRef.current = true;
+    setActionBusy(true);
+    setErrorMsg(null);
+    setStatusMsg(null);
+    try {
+      const res = await groupsApi.submitShiftComparison(group.id, {
+        shiftLabel: label,
+        eng: Math.max(0, Math.min(100, Number(cmpEng) || 0)),
+        reas: Math.max(0, Math.min(50, Number(cmpReas) || 0)),
+        gk: Math.max(0, Math.min(50, Number(cmpGk) || 0)),
+      });
+      onGroupUpdated(res.group);
+      setCmpEng('');
+      setCmpReas('');
+      setCmpGk('');
+      setStatusMsg(`Added your marks for "${label}" to the Same-Shift Comparison Matrix.`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to save shift comparison.');
+    } finally {
+      actionLockRef.current = false;
+      setActionBusy(false);
+    }
+  };
+
   const handleStartSync = async () => {
+    if (actionLockRef.current) return;
+    actionLockRef.current = true;
+    setActionBusy(true);
     setErrorMsg(null);
     setStatusMsg(null);
     try {
@@ -107,17 +265,23 @@ export default function GroupExtrasPanel({
       setStatusMsg('3-2-1 Synced Dictation Countdown started for everyone!');
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Unable to start synced countdown.');
+    } finally {
+      actionLockRef.current = false;
+      setActionBusy(false);
     }
   };
 
   const handleSubmitSkillScore = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (actionLockRef.current) return;
     setErrorMsg(null);
     setStatusMsg(null);
     if (myErrPct.trim() === '' || myWpm.trim() === '') {
       setErrorMsg('Enter both your Error % and WPM to post a score.');
       return;
     }
+    actionLockRef.current = true;
+    setActionBusy(true);
     try {
       const res = await groupsApi.submitDictationScore(group.id, {
         errorPct: Math.max(0, Math.min(100, Number(myErrPct) || 0)),
@@ -128,17 +292,23 @@ export default function GroupExtrasPanel({
       setStatusMsg('Dictation & typing score posted to Weekly Error-Rate Leaderboard.');
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Unable to post dictation score.');
+    } finally {
+      actionLockRef.current = false;
+      setActionBusy(false);
     }
   };
 
   const handleSubmitEssay = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (actionLockRef.current) return;
     setErrorMsg(null);
     setStatusMsg(null);
     if (!essayTitle.trim() || essayContent.trim().length < 20) {
       setErrorMsg('Please enter a title and at least 20 characters of draft text.');
       return;
     }
+    actionLockRef.current = true;
+    setActionBusy(true);
     try {
       const res = await groupsApi.submitPeerEssay(group.id, {
         type: essayType,
@@ -151,10 +321,16 @@ export default function GroupExtrasPanel({
       setStatusMsg('Submitted draft for peer 100-mark rubric review.');
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Unable to submit essay for review.');
+    } finally {
+      actionLockRef.current = false;
+      setActionBusy(false);
     }
   };
 
   const handleSubmitReview = async (essayId: string) => {
+    if (actionLockRef.current) return;
+    actionLockRef.current = true;
+    setActionBusy(true);
     setErrorMsg(null);
     setStatusMsg(null);
     try {
@@ -172,17 +348,23 @@ export default function GroupExtrasPanel({
       setStatusMsg('Peer rubric grade submitted.');
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Unable to submit peer review.');
+    } finally {
+      actionLockRef.current = false;
+      setActionBusy(false);
     }
   };
 
   const handleSaveTravel = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (actionLockRef.current) return;
     setErrorMsg(null);
     setStatusMsg(null);
     if (!travelCity.trim()) {
       setErrorMsg('Please enter your exam center city.');
       return;
     }
+    actionLockRef.current = true;
+    setActionBusy(true);
     try {
       const res = await groupsApi.saveTravelTag(group.id, {
         examName: travelExam.trim() || 'SSC / HC Exam',
@@ -195,6 +377,9 @@ export default function GroupExtrasPanel({
       setStatusMsg('Exam-center city & shift saved to Travel Buddy Matcher.');
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Unable to save travel tag.');
+    } finally {
+      actionLockRef.current = false;
+      setActionBusy(false);
     }
   };
 
@@ -210,6 +395,327 @@ export default function GroupExtrasPanel({
           {statusMsg}
         </div>
       )}
+
+      {/* Shared Daily Challenge (PYQ / Mock / Custom + Live Leaderboard) */}
+      <section className="bg-white/95 dark:bg-slate-900/95 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
+              <Trophy className="w-4 h-4 accent-text" />
+              <span>Shared Daily Challenge</span>
+            </h3>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400">
+              Pick one SSC PYQ shift or Mock for today—compare completion ticks and scores automatically.
+            </p>
+          </div>
+          {group.dailyChallenge && (
+            <span className="text-[11px] font-semibold px-2.5 py-0.5 rounded-full bg-indigo-50 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800">
+              {group.dailyChallenge.date} · {group.dailyChallenge.targetType.toUpperCase()} (/{group.dailyChallenge.maxScore})
+            </span>
+          )}
+        </div>
+
+        <form onSubmit={handleSetDailyChallenge} className="grid grid-cols-12 gap-2">
+          <input
+            type="text"
+            value={dcTitle}
+            onChange={(e) => setDcTitle(e.target.value)}
+            placeholder="e.g. SSC Steno 09 Sep 2026 Shift 1 or Full Mock #12"
+            aria-label="Daily challenge title"
+            className="col-span-12 sm:col-span-5 px-2.5 py-1.5 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-white"
+          />
+          <select
+            value={dcType}
+            onChange={(e) => {
+              const v = e.target.value as 'pyq' | 'mock' | 'custom';
+              setDcType(v);
+              if (v === 'pyq' || v === 'mock') setDcMax(200);
+            }}
+            aria-label="Challenge type"
+            className="col-span-4 sm:col-span-2 px-2 py-1.5 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-white"
+          >
+            <option value="pyq">PYQ Shift</option>
+            <option value="mock">Full Mock</option>
+            <option value="custom">Custom</option>
+          </select>
+          <input
+            type="number"
+            min={1}
+            max={500}
+            value={dcMax}
+            onChange={(e) => setDcMax(Number(e.target.value))}
+            aria-label="Challenge max score"
+            placeholder="Max"
+            className="col-span-4 sm:col-span-2 px-2.5 py-1.5 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-white"
+          />
+          <button
+            type="submit"
+            disabled={dcBusy}
+            className="col-span-4 sm:col-span-3 px-3 py-1.5 rounded-lg btn-accent text-xs font-semibold disabled:opacity-60 cursor-pointer"
+          >
+            {group.dailyChallenge ? 'Update Target' : 'Set Challenge'}
+          </button>
+        </form>
+
+        {group.dailyChallenge && (
+          <div className="space-y-2.5 pt-1 border-t border-slate-100 dark:border-slate-800">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <p className="font-bold text-slate-900 dark:text-white">
+                Today: {group.dailyChallenge.title}
+                <span className="ml-2 text-[11px] font-normal text-slate-500">
+                  set by {group.dailyChallenge.setBy}
+                </span>
+              </p>
+              <span className="text-[11px] text-slate-500 tabular-nums">
+                {dailyLeaderboard.filter((s) => s.completed).length}/{group.members.length} done
+              </span>
+            </div>
+
+            <div className="grid grid-cols-12 gap-2">
+              <input
+                type="number"
+                step="0.25"
+                min={0}
+                max={group.dailyChallenge.maxScore}
+                value={dcScore}
+                onChange={(e) => setDcScore(e.target.value)}
+                placeholder={`Score (optional /${group.dailyChallenge.maxScore})`}
+                aria-label="Your daily challenge score"
+                className="col-span-6 sm:col-span-4 px-2.5 py-1.5 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-white"
+              />
+              <input
+                type="text"
+                value={dcNote}
+                onChange={(e) => setDcNote(e.target.value)}
+                placeholder="Optional 1-line note"
+                aria-label="Daily challenge note"
+                className="col-span-6 sm:col-span-5 px-2.5 py-1.5 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-white"
+              />
+              <button
+                type="button"
+                disabled={dcBusy}
+                onClick={() => handleSubmitDailyChallenge(true)}
+                className="col-span-12 sm:col-span-3 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold disabled:opacity-60 cursor-pointer"
+              >
+                {myDailySubmission?.completed ? 'Update Score ✓' : 'Mark Done'}
+              </button>
+            </div>
+
+            {dailyLeaderboard.length > 0 ? (
+              <div className="divide-y divide-slate-100 dark:divide-slate-800 rounded-xl border border-slate-200/80 dark:border-slate-800 overflow-hidden">
+                {dailyLeaderboard.map((sub, idx) => (
+                  <div
+                    key={sub.userId}
+                    className="px-3 py-2 flex items-center justify-between gap-2 text-xs bg-slate-50/70 dark:bg-slate-950/60"
+                  >
+                    <div className="min-w-0 flex items-center gap-2">
+                      <span className="w-5 text-center font-mono font-bold text-slate-500">
+                        #{idx + 1}
+                      </span>
+                      <span className="font-semibold text-slate-900 dark:text-white truncate">
+                        {sub.userName}
+                      </span>
+                      {sub.note && (
+                        <span className="text-[11px] text-slate-500 truncate hidden sm:inline">
+                          — {sub.note}
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0 tabular-nums">
+                      {sub.score !== undefined && (
+                        <span className="font-mono font-bold text-indigo-700 dark:text-indigo-300">
+                          {sub.score}/{sub.maxScore || group.dailyChallenge?.maxScore}
+                        </span>
+                      )}
+                      <span className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                        sub.completed
+                          ? 'bg-emerald-100 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-300'
+                          : 'bg-slate-200 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                      }`}>
+                        {sub.completed ? 'DONE' : 'PENDING'}
+                      </span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                No submissions yet—be the first to tick today’s challenge!
+              </p>
+            )}
+          </div>
+        )}
+      </section>
+
+      {/* Group Same-Shift Comparison Matrix */}
+      <section className="bg-white/95 dark:bg-slate-900/95 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
+              <BarChart3 className="w-4 h-4 accent-text" />
+              <span>Group Same-Shift Comparison Matrix</span>
+            </h3>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400">
+              Log the same PYQ shift or full mock to compare Eng (/100), Reas (/50), GK (/50) &amp; gap vs group best.
+            </p>
+          </div>
+          <span className="text-[11px] font-mono text-slate-400">
+            {shiftComparisonGroups.length} shift{shiftComparisonGroups.length === 1 ? '' : 's'}
+          </span>
+        </div>
+
+        <form onSubmit={handleSubmitShiftComparison} className="grid grid-cols-12 gap-2">
+          <input
+            type="text"
+            list="group-shift-suggestions"
+            value={cmpShift}
+            onChange={(e) => setCmpShift(e.target.value)}
+            placeholder="Shift (e.g. SSC Steno 09 Sep 2026 Shift 1)"
+            aria-label="Comparison shift label"
+            className="col-span-12 sm:col-span-4 px-2.5 py-1.5 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-white"
+          />
+          <datalist id="group-shift-suggestions">
+            {shiftComparisonGroups.map((g) => (
+              <option key={g.shiftLabel} value={g.shiftLabel} />
+            ))}
+            <option value="SSC Steno 09 Sep 2026 Shift 1" />
+            <option value="SSC Steno 06 Aug 2025 Shift 1" />
+            <option value="SSC Steno 10 Dec 2024 Shift 1" />
+          </datalist>
+          <input
+            type="number"
+            step="0.25"
+            min={0}
+            max={100}
+            value={cmpEng}
+            onChange={(e) => setCmpEng(e.target.value)}
+            placeholder="Eng /100"
+            aria-label="English marks out of 100"
+            className="col-span-4 sm:col-span-2 px-2 py-1.5 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-white"
+          />
+          <input
+            type="number"
+            step="0.25"
+            min={0}
+            max={50}
+            value={cmpReas}
+            onChange={(e) => setCmpReas(e.target.value)}
+            placeholder="Reas /50"
+            aria-label="Reasoning marks out of 50"
+            className="col-span-4 sm:col-span-2 px-2 py-1.5 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-white"
+          />
+          <input
+            type="number"
+            step="0.25"
+            min={0}
+            max={50}
+            value={cmpGk}
+            onChange={(e) => setCmpGk(e.target.value)}
+            placeholder="GK /50"
+            aria-label="GK marks out of 50"
+            className="col-span-4 sm:col-span-2 px-2 py-1.5 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-white"
+          />
+          <button
+            type="submit"
+            disabled={actionBusy}
+            className="col-span-12 sm:col-span-2 px-3 py-1.5 rounded-lg btn-accent text-xs font-semibold disabled:opacity-60 cursor-pointer"
+          >
+            Add Score
+          </button>
+        </form>
+
+        {shiftComparisonGroups.length === 0 ? (
+          <p className="text-[11px] text-slate-500 dark:text-slate-400">
+            No shared shift scores yet—enter your Eng, Reas &amp; GK marks above to start a side-by-side matrix.
+          </p>
+        ) : (
+          <div className="space-y-3">
+            {shiftComparisonGroups.slice(0, 6).map((sg) => (
+              <div
+                key={sg.shiftLabel}
+                className="rounded-xl border border-slate-200 dark:border-slate-800 overflow-hidden"
+              >
+                <div className="px-3 py-2 bg-slate-50 dark:bg-slate-950/70 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2 text-xs">
+                  <span className="font-bold text-slate-900 dark:text-white truncate">
+                    {sg.shiftLabel}
+                  </span>
+                  <span className="text-[11px] font-mono text-slate-500 shrink-0">
+                    Top: {sg.maxTotal}/200
+                  </span>
+                </div>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-xs">
+                    <thead>
+                      <tr className="text-[10px] uppercase tracking-wider text-slate-500 bg-white dark:bg-slate-900 border-b border-slate-100 dark:border-slate-800">
+                        <th className="text-left px-3 py-1.5 font-semibold">Member</th>
+                        <th className="text-right px-2 py-1.5 font-semibold">Eng</th>
+                        <th className="text-right px-2 py-1.5 font-semibold">Reas</th>
+                        <th className="text-right px-2 py-1.5 font-semibold">GK</th>
+                        <th className="text-right px-2 py-1.5 font-semibold">Total</th>
+                        <th className="text-right px-3 py-1.5 font-semibold">Gap</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                      {sg.rows.map((row) => {
+                        const gap = Number((sg.maxTotal - row.total).toFixed(2));
+                        const isMe = row.userId === user.id;
+                        return (
+                          <tr
+                            key={`${sg.shiftLabel}-${row.userId}`}
+                            className={isMe ? 'bg-indigo-50/40 dark:bg-indigo-950/20' : ''}
+                          >
+                            <td className="px-3 py-1.5 font-semibold text-slate-900 dark:text-white whitespace-nowrap">
+                              {row.userName}
+                              {isMe && (
+                                <span className="ml-1.5 text-[10px] font-mono accent-text">(You)</span>
+                              )}
+                            </td>
+                            <td
+                              className={`text-right px-2 py-1.5 font-mono tabular-nums ${
+                                sg.maxEng > 0 && row.eng === sg.maxEng ? 'font-bold text-emerald-600 dark:text-emerald-400' : 'text-slate-600 dark:text-slate-300'
+                              }`}
+                            >
+                              {row.eng}
+                            </td>
+                            <td
+                              className={`text-right px-2 py-1.5 font-mono tabular-nums ${
+                                sg.maxReas > 0 && row.reas === sg.maxReas ? 'font-bold text-emerald-600 dark:text-emerald-400' : 'text-slate-600 dark:text-slate-300'
+                              }`}
+                            >
+                              {row.reas}
+                            </td>
+                            <td
+                              className={`text-right px-2 py-1.5 font-mono tabular-nums ${
+                                sg.maxGk > 0 && row.gk === sg.maxGk ? 'font-bold text-emerald-600 dark:text-emerald-400' : 'text-slate-600 dark:text-slate-300'
+                              }`}
+                            >
+                              {row.gk}
+                            </td>
+                            <td
+                              className={`text-right px-2 py-1.5 font-mono tabular-nums font-bold ${
+                                sg.maxTotal > 0 && row.total === sg.maxTotal ? 'text-indigo-700 dark:text-indigo-300' : 'text-slate-900 dark:text-white'
+                              }`}
+                            >
+                              {row.total}
+                            </td>
+                            <td className="text-right px-3 py-1.5 font-mono tabular-nums text-[11px]">
+                              {sg.maxTotal > 0 && gap === 0 ? (
+                                <span className="text-emerald-600 dark:text-emerald-400 font-bold">Leader</span>
+                              ) : (
+                                <span className="text-amber-600 dark:text-amber-400">{sg.maxTotal === 0 ? '—' : `-${gap}`}</span>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
 
       {/* Row 1: 16. Synced Dictation 3-2-1 Countdown + 17. Weekly Error-Rate Leaderboard */}
       <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
@@ -250,8 +756,9 @@ export default function GroupExtrasPanel({
             />
             <button
               type="button"
+              disabled={actionBusy}
               onClick={handleStartSync}
-              className="col-span-7 px-3 py-1.5 rounded-lg btn-accent text-xs font-semibold inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer"
+              className="col-span-7 px-3 py-1.5 rounded-lg btn-accent text-xs font-semibold inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer disabled:opacity-60"
             >
               <Timer className="w-3.5 h-3.5 shrink-0" />
               <span>Start 5s Sync</span>
@@ -306,7 +813,8 @@ export default function GroupExtrasPanel({
             />
             <button
               type="submit"
-              className="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold cursor-pointer"
+              disabled={actionBusy}
+              className="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold cursor-pointer disabled:opacity-60"
             >
               Submit Score
             </button>
@@ -421,7 +929,8 @@ export default function GroupExtrasPanel({
             />
             <button
               type="submit"
-              className="col-span-2 px-3 py-1.5 rounded-lg btn-accent text-xs font-semibold cursor-pointer"
+              disabled={actionBusy}
+              className="col-span-2 px-3 py-1.5 rounded-lg btn-accent text-xs font-semibold cursor-pointer disabled:opacity-60"
             >
               Tag My Exam City &amp; Shift
             </button>
@@ -493,7 +1002,8 @@ export default function GroupExtrasPanel({
             />
             <button
               type="submit"
-              className="px-3 py-1.5 rounded-lg btn-accent text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+              disabled={actionBusy}
+              className="px-3 py-1.5 rounded-lg btn-accent text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
             >
               <Send className="w-3.5 h-3.5" />
               <span>Post Draft</span>
@@ -577,8 +1087,9 @@ export default function GroupExtrasPanel({
                       />
                       <button
                         type="button"
+                        disabled={actionBusy}
                         onClick={() => handleSubmitReview(pe.id)}
-                        className="px-3 py-1.5 rounded-lg btn-accent text-xs font-semibold cursor-pointer"
+                        className="px-3 py-1.5 rounded-lg btn-accent text-xs font-semibold cursor-pointer disabled:opacity-60"
                       >
                         Save ({rStruct + rLegal + rGram + rWord + rConc}/100)
                       </button>

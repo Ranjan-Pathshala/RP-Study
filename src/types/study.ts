@@ -22,7 +22,18 @@ export interface TaskTrackerLink {
   kind: 'pyq-shift' | 'pyq-pyct' | 'pyq-pyst' | 'gk-day' | 'syllabus';
   id: string;
   section?: 'english' | 'reasoning' | 'ga' | 'full';
+  sections?: ('english' | 'reasoning' | 'ga')[];
   label?: string;
+}
+
+export interface CustomPyqShiftItem {
+  id: string;
+  part: 'steno' | 'cgl' | 'chsl' | 'other';
+  year: string;
+  exam: string;
+  examDate: string;
+  shift: string;
+  fullLabel: string;
 }
 
 export interface GoalBatchAttachment {
@@ -176,6 +187,9 @@ export interface TestbookMockEntry {
     conceptGap: number;
   };
   weakTopics: string[];
+  testKind?: 'full' | 'sectional';
+  sectionKey?: 'english' | 'reasoning' | 'ga' | 'mixed';
+  sectionMax?: number;
   testUrl?: string;
   reattemptDate?: string;
   firstHalfAcc?: number;
@@ -267,6 +281,9 @@ export interface ExamFormEntry {
   feePaid: boolean;
   applied: boolean;
   admitCardReady: boolean;
+  cityIntimationReady?: boolean;
+  examDate?: string;
+  leadDays?: number;
   rollNumber: string;
   portalUrl: string;
 }
@@ -352,6 +369,13 @@ export interface PyqWeeklyLogEntry {
   total: string;
 }
 
+export interface StenoClassCheckIn {
+  date: string; // YYYY-MM-DD
+  status: 'attended' | 'missed';
+  topic?: string;
+  updatedAt: string;
+}
+
 export interface StudyHubExtras {
   frozenDates: string[];
   customDriveUrl: string;
@@ -408,6 +432,12 @@ export interface StudyHubExtras {
   pyqWeeklyLogs?: PyqWeeklyLogEntry[];
   dailyStartTimes?: Record<string, string>;
   weeklySubjectTargets?: Record<string, number>;
+  autoCarryOverdue?: boolean;
+  customPyqShifts?: CustomPyqShiftItem[];
+  stenoAttendance?: StenoClassCheckIn[];
+  preferredExamShift?: 'morning' | 'afternoon' | 'evening' | 'custom';
+  examShiftStart?: string; // HH:MM (24h)
+  examShiftEnd?: string;   // HH:MM (24h)
 }
 
 export interface GoalRangePlan {
@@ -600,6 +630,39 @@ export interface GroupSilentSprint {
   participants: { userId: string; userName: string; joinedAt: number }[];
 }
 
+export interface GroupDailyChallengeSubmission {
+  userId: string;
+  userName: string;
+  completed: boolean;
+  score?: number;
+  maxScore?: number;
+  note?: string;
+  submittedAt: string;
+}
+
+export interface GroupDailyChallenge {
+  id: string;
+  date: string;
+  title: string;
+  targetType: 'pyq' | 'mock' | 'custom';
+  maxScore: number;
+  setBy: string;
+  updatedAt: string;
+  submissions: GroupDailyChallengeSubmission[];
+}
+
+export interface GroupShiftComparisonEntry {
+  id: string;
+  shiftLabel: string;
+  userId: string;
+  userName: string;
+  eng: number;
+  reas: number;
+  gk: number;
+  total: number;
+  updatedAt: string;
+}
+
 export interface StudyGroup {
   id: string;
   name: string;
@@ -618,6 +681,8 @@ export interface StudyGroup {
   sharedTimer?: GroupSharedTimer | null;
   raisedHands?: GroupRaisedHand[];
   weeklyChallenge?: GroupWeeklyChallenge | null;
+  dailyChallenge?: GroupDailyChallenge | null;
+  shiftComparisons?: GroupShiftComparisonEntry[];
   sharedResources?: GroupResourceItem[];
   callAttendance?: GroupCallAttendanceEntry[];
   polls?: GroupPoll[];

@@ -1,10 +1,11 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowDown,
   ArrowRight,
   ArrowUp,
   BarChart3,
+  Bell,
   Briefcase,
   CalendarClock,
   Check,
@@ -36,17 +37,21 @@ import {
 import {
   DailyReflection,
   DailyTask,
+  ExamFormEntry,
   GkDayProgress,
   GoalRangePlan,
   HolidayDateItem,
   MasterRoutineSlot,
   PriorityQuadrant,
+  PyqShiftProgress,
+  StenoClassCheckIn,
   TaskStatus,
 } from '../types/study';
 import {
   addDaysISO,
   buildGoalRangeTasks,
   buildMultiSubjectGoalPlans,
+  buildSundayCatchUpPlan,
   computeGoalPlanProgress,
   DayAdjustMode,
   findFreeTimeGaps,
@@ -60,12 +65,18 @@ import {
 } from '../utils/routineEngine';
 import { audioStudio } from '../utils/audioStudio';
 import {
+  computeExamFormAlerts,
   computePracticeSplit,
+  computeStenoAttendanceStats,
   detectExternalLauncher,
   detectForgottenSubjects,
+  detectTaskResultKind,
+  evaluateExamShiftBioClock,
   EXAM_BAG_ITEMS,
   ExamDayModeState,
   formatWhatsAppSchedule,
+  RP_SKILL_URL,
+  TESTBOOK_URL,
   WeeklySummaryCardData,
 } from '../utils/studyToolkit';
 
@@ -165,12 +176,35 @@ interface DailyScheduleViewProps {
     sourceDate: string;
     targetDate: string;
     preferredStart?: string;
+    includeAllPrevious?: boolean;
   }) => Promise<{ summary: string; targetDate: string; movedCount: number }>;
+  autoCarryOverdue?: boolean;
+  onToggleAutoCarryOverdue?: (val: boolean) => Promise<void>;
+  onQuickLogResult?: (
+    task: DailyTask,
+    result:
+      | { kind: 'mock'; eng: number; reas: number; gk: number }
+      | { kind: 'skill'; wpm: number; errorPct: number }
+  ) => Promise<string>;
   examDayMode?: ExamDayModeState;
   examBagChecklist?: Record<string, boolean>;
   onToggleExamBagItem?: (examId: string, itemKey: string) => Promise<void>;
   weeklySummary?: WeeklySummaryCardData;
   onNavigateAnalytics?: () => void;
+  stenoAttendance?: StenoClassCheckIn[];
+  onLogStenoAttendance?: (date: string, status: 'attended' | 'missed', topic?: string) => Promise<void>;
+  pyqProgress?: Record<string, PyqShiftProgress>;
+  examForms?: ExamFormEntry[];
+  pinnedExamTitle?: string;
+  preferredExamShift?: 'morning' | 'afternoon' | 'evening' | 'custom';
+  examShiftStart?: string;
+  examShiftEnd?: string;
+  onUpdateExamShift?: (patch: {
+    preferredExamShift: 'morning' | 'afternoon' | 'evening' | 'custom';
+    examShiftStart: string;
+    examShiftEnd: string;
+  }) => Promise<void>;
+  onNavigateExams?: () => void;
 }
 
 interface GoalDraftItem {
@@ -285,11 +319,24 @@ export const DailyScheduleView: React.FC<DailyScheduleViewProps> = ({
   dailyStartTime,
   onLogStartTime,
   onCarryUnfinished,
+  autoCarryOverdue = true,
+  onToggleAutoCarryOverdue,
+  onQuickLogResult,
   examDayMode,
   examBagChecklist = {},
   onToggleExamBagItem,
   weeklySummary,
   onNavigateAnalytics,
+  stenoAttendance = [],
+  onLogStenoAttendance,
+  pyqProgress = {},
+  examForms = [],
+  pinnedExamTitle = '',
+  preferredExamShift = 'morning',
+  examShiftStart = '09:00',
+  examShiftEnd = '11:00',
+  onUpdateExamShift,
+  onNavigateExams,
 }) => {
   const [showModal, setShowModal] = useState(false);
   const [showCarryModal, setShowCarryModal] = useState(false);
@@ -299,6 +346,25 @@ export const DailyScheduleView: React.FC<DailyScheduleViewProps> = ({
   const [carryBusy, setCarryBusy] = useState(false);
   const [startLogBusy, setStartLogBusy] = useState(false);
   const [showSundayRecap, setShowSundayRecap] = useState(Boolean(weeklySummary?.isSunday));
+  const [stenoTopicDraft, setStenoTopicDraft] = useState('');
+  const [stenoAttBusy, setStenoAttBusy] = useState(false);
+  const [sundayPlanBusy, setSundayPlanBusy] = useState(false);
+  const [sundayPlanNotice, setSundayPlanNotice] = useState<string | null>(null);
+  const sundayPlanLockRef = useRef(false);
+  const stenoAttLockRef = useRef(false);
+  const [bioClockNow, setBioClockNow] = useState(() => {
+    const d = new Date();
+    return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+  });
+  const [shiftNotice, setShiftNotice] = useState<string | null>(null);
+  const shiftMockLockRef = useRef(false);
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      const d = new Date();
+      setBioClockNow(`${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`);
+    }, 30000);
+    return () => window.clearInterval(id);
+  }, []);
   const [selectedSlotId, setSelectedSlotId] = useState('custom');
   const [startTime, setStartTime] = useState('09:00');
   const [endTime, setEndTime] = useState('10:00');
@@ -311,6 +377,20 @@ export const DailyScheduleView: React.FC<DailyScheduleViewProps> = ({
   const [savingTask, setSavingTask] = useState(false);
   const [quickText, setQuickText] = useState('');
   const [quickBusy, setQuickBusy] = useState(false);
+  const savingTaskRef = useRef(false);
+  const quickBusyRef = useRef(false);
+  const goalSubmittingRef = useRef(false);
+  const resultSavingRef = useRef(false);
+  const [resultPrompt, setResultPrompt] = useState<{
+    task: DailyTask;
+    kind: 'mock' | 'skill';
+  } | null>(null);
+  const [resEng, setResEng] = useState('');
+  const [resReas, setResReas] = useState('');
+  const [resGk, setResGk] = useState('');
+  const [resWpm, setResWpm] = useState('');
+  const [resErrPct, setResErrPct] = useState('');
+  const [resSaving, setResSaving] = useState(false);
 
   // Busy / Reschedule state
   const [showBusyModal, setShowBusyModal] = useState(false);
@@ -551,11 +631,13 @@ export const DailyScheduleView: React.FC<DailyScheduleViewProps> = ({
 
   const handleSubmitTask = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (savingTaskRef.current) return;
     setModalError(null);
     if (timeToMinutes(endTime) <= timeToMinutes(startTime)) {
       setModalError('End time must be after start time.');
       return;
     }
+    savingTaskRef.current = true;
     setSavingTask(true);
     try {
       await onCreateTask({
@@ -575,6 +657,7 @@ export const DailyScheduleView: React.FC<DailyScheduleViewProps> = ({
     } catch (err) {
       setModalError(err instanceof Error ? err.message : 'Could not add task.');
     } finally {
+      savingTaskRef.current = false;
       setSavingTask(false);
     }
   };
@@ -644,6 +727,9 @@ export const DailyScheduleView: React.FC<DailyScheduleViewProps> = ({
   };
 
   const handleQuickAddForgotten = async (subjectName: string) => {
+    if (quickBusyRef.current) return;
+    quickBusyRef.current = true;
+    setQuickBusy(true);
     try {
       await onCreateTask({
         date: selectedDate,
@@ -661,6 +747,9 @@ export const DailyScheduleView: React.FC<DailyScheduleViewProps> = ({
       setTaskName(`${subjectName} 45m Revival Sprint`);
       setPriority('Q1');
       setShowModal(true);
+    } finally {
+      quickBusyRef.current = false;
+      setQuickBusy(false);
     }
   };
 
@@ -670,7 +759,7 @@ export const DailyScheduleView: React.FC<DailyScheduleViewProps> = ({
     defaultTitle: string,
     slotPriority: PriorityQuadrant = 'Q2'
   ) => {
-    if (quickBusy) return;
+    if (quickBusyRef.current) return;
     const title = quickText.trim() || defaultTitle;
     const lower = title.toLowerCase();
     const detectedSubject = quickText.trim()
@@ -691,6 +780,7 @@ export const DailyScheduleView: React.FC<DailyScheduleViewProps> = ({
         : 9 * 60;
     const startSlot = minutesToTime(baseMins);
     const endSlot = minutesToTime(Math.min(23 * 60 + 45, baseMins + mins));
+    quickBusyRef.current = true;
     setQuickBusy(true);
     try {
       await onCreateTask({
@@ -710,6 +800,7 @@ export const DailyScheduleView: React.FC<DailyScheduleViewProps> = ({
         text: err instanceof Error ? err.message : 'Could not quick-add task.',
       });
     } finally {
+      quickBusyRef.current = false;
       setQuickBusy(false);
     }
   };
@@ -1165,6 +1256,318 @@ export const DailyScheduleView: React.FC<DailyScheduleViewProps> = ({
         </div>
       )}
 
+      {/* Target Exam Shift Bio-Clock Alert */}
+      {(() => {
+        const bio = evaluateExamShiftBioClock(
+          bioClockNow,
+          examShiftStart,
+          examShiftEnd,
+          pinnedExamTitle
+        );
+        const presets: {
+          id: 'morning' | 'afternoon' | 'evening';
+          label: string;
+          start: string;
+          end: string;
+        }[] = [
+          { id: 'morning', label: '09–11 AM', start: '09:00', end: '11:00' },
+          { id: 'afternoon', label: '01–03 PM', start: '13:00', end: '15:00' },
+          { id: 'evening', label: '04–06 PM', start: '16:00', end: '18:00' },
+        ];
+        const statusCls =
+          bio.status === 'live'
+            ? 'border-emerald-300 dark:border-emerald-800 bg-emerald-50/70 dark:bg-emerald-950/30'
+            : bio.status === 'upcoming'
+              ? 'border-indigo-200 dark:border-indigo-900/70 bg-indigo-50/50 dark:bg-indigo-950/20'
+              : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900';
+        return (
+          <div className={`surface-card rounded-xl border px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2.5 no-print ${statusCls}`}>
+            <div className="min-w-0 flex items-center gap-2">
+              <Clock className={`w-4 h-4 shrink-0 ${bio.status === 'live' ? 'text-emerald-600 dark:text-emerald-400 animate-pulse' : 'accent-text'}`} />
+              <div className="min-w-0">
+                <p className="text-xs font-bold text-slate-900 dark:text-white truncate">
+                  Exam Shift Bio-Clock ({bio.displayWindow})
+                  {bio.status === 'live' && (
+                    <span className="ml-2 px-1.5 py-0.5 rounded bg-emerald-600 text-white text-[10px] font-bold">
+                      LIVE
+                    </span>
+                  )}
+                </p>
+                <p className="text-[11px] text-slate-600 dark:text-slate-300">
+                  {shiftNotice || bio.message}
+                </p>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {onUpdateExamShift &&
+                presets.map((p) => (
+                  <button
+                    key={p.id}
+                    type="button"
+                    onClick={() =>
+                      onUpdateExamShift({
+                        preferredExamShift: p.id,
+                        examShiftStart: p.start,
+                        examShiftEnd: p.end,
+                      })
+                    }
+                    className={`px-2 py-1 rounded-md text-[10px] font-semibold cursor-pointer transition-colors ${
+                      preferredExamShift === p.id
+                        ? 'btn-accent'
+                        : 'bg-white/80 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700'
+                    }`}
+                  >
+                    {p.label}
+                  </button>
+                ))}
+              {onUpdateExamShift && (
+                <input
+                  type="time"
+                  value={examShiftStart}
+                  aria-label="Custom exam shift start time"
+                  onChange={(e) => {
+                    const start = e.target.value || '09:00';
+                    const endMins = Math.min(23 * 60 + 55, timeToMinutes(start) + 120);
+                    onUpdateExamShift({
+                      preferredExamShift: 'custom',
+                      examShiftStart: start,
+                      examShiftEnd: minutesToTime(endMins),
+                    });
+                  }}
+                  className="px-1.5 py-0.5 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-[10px] font-mono text-slate-800 dark:text-slate-200"
+                />
+              )}
+              <button
+                type="button"
+                onClick={async () => {
+                  if (shiftMockLockRef.current) return;
+                  shiftMockLockRef.current = true;
+                  try {
+                    const targetDate =
+                      selectedDate === todayDate && bio.status === 'done'
+                        ? addDaysISO(selectedDate, 1)
+                        : selectedDate;
+                    await onCreateTask({
+                      date: targetDate,
+                      startTime: examShiftStart,
+                      endTime: examShiftEnd,
+                      autoSlot: true,
+                      subject: 'Mock CBT',
+                      taskName: `${pinnedExamTitle || 'SSC'} Shift-Matched Mock CBT`,
+                      priority: 'Q1',
+                      status: 'Pending',
+                      notes: 'Scheduled at your target exam shift bio-clock window.',
+                    });
+                    setShiftNotice(`Scheduled shift-matched mock on ${targetDate} (${bio.displayWindow}).`);
+                    window.setTimeout(() => setShiftNotice(null), 3500);
+                  } finally {
+                    shiftMockLockRef.current = false;
+                  }
+                }}
+                className="px-2.5 py-1 rounded-lg bg-slate-900 dark:bg-white text-white dark:text-slate-900 text-[11px] font-semibold cursor-pointer"
+              >
+                + Mock at Shift
+              </button>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* Compact Exam Form & Admit Card Expiry Alerts */}
+      {(() => {
+        const urgentAlerts = computeExamFormAlerts(examForms, todayDate);
+        if (urgentAlerts.length === 0) return null;
+        return (
+          <div className="surface-card rounded-xl border border-amber-300/80 dark:border-amber-800 bg-amber-50/75 dark:bg-amber-950/30 px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 no-print">
+            <div className="min-w-0 flex items-start gap-2">
+              <Bell className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+              <div className="min-w-0 space-y-0.5">
+                {urgentAlerts.slice(0, 3).map((al, idx) => (
+                  <p
+                    key={`${al.formId}-${al.kind}-${idx}`}
+                    className={`text-[11px] truncate ${
+                      al.severity === 'overdue'
+                        ? 'font-bold text-rose-700 dark:text-rose-300'
+                        : 'font-semibold text-amber-900 dark:text-amber-200'
+                    }`}
+                  >
+                    {al.message}
+                  </p>
+                ))}
+              </div>
+            </div>
+            {onNavigateExams && (
+              <button
+                type="button"
+                onClick={onNavigateExams}
+                className="px-2.5 py-1 rounded-lg border border-amber-400/70 dark:border-amber-700 bg-white/80 dark:bg-slate-900 text-[11px] font-semibold text-amber-900 dark:text-amber-200 cursor-pointer shrink-0"
+              >
+                Open Forms
+              </button>
+            )}
+          </div>
+        );
+      })()}
+
+      {/* Morning Stenography Class Check-In (08:00–11:00 AM Mon–Fri) */}
+      {showStenoTools && onLogStenoAttendance && (() => {
+        const dayOfWeek = getDayOfWeekFromDate(selectedDate);
+        const isWeekday = dayOfWeek !== 'Saturday' && dayOfWeek !== 'Sunday';
+        const attStats = computeStenoAttendanceStats(stenoAttendance, selectedDate);
+        const curStatus = attStats.todayEntry?.status || null;
+        const handleCheckIn = async (nextStatus: 'attended' | 'missed') => {
+          if (stenoAttLockRef.current) return;
+          stenoAttLockRef.current = true;
+          setStenoAttBusy(true);
+          try {
+            const topicToSave =
+              stenoTopicDraft.trim() || attStats.todayEntry?.topic || '';
+            await onLogStenoAttendance(selectedDate, nextStatus, topicToSave);
+            setStenoTopicDraft('');
+          } finally {
+            stenoAttLockRef.current = false;
+            setStenoAttBusy(false);
+          }
+        };
+        return (
+          <div className="surface-card rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2.5 no-print">
+            <div className="min-w-0 flex items-center gap-2">
+              <Sunrise className="w-4 h-4 accent-text shrink-0" />
+              <div className="min-w-0">
+                <p className="text-xs font-bold text-slate-900 dark:text-white truncate">
+                  Offline Stenography Class (08:00–11:00 AM)
+                </p>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                  {attStats.monthKey}: {attStats.attended} attended · {attStats.missed} missed
+                  {attStats.totalLogged > 0 ? ` (${attStats.ratePct}%)` : ''}
+                  {attStats.streak > 0 ? ` · ${attStats.streak}-day streak` : ''}
+                  {attStats.todayEntry?.topic ? ` · “${attStats.todayEntry.topic}”` : ''}
+                </p>
+              </div>
+            </div>
+            {isWeekday ? (
+              <div className="flex flex-wrap items-center gap-1.5">
+                <input
+                  type="text"
+                  value={stenoTopicDraft}
+                  onChange={(e) => setStenoTopicDraft(e.target.value)}
+                  placeholder="Optional dictation topic..."
+                  aria-label="Offline stenography class topic"
+                  className="w-40 sm:w-48 px-2.5 py-1 text-[11px] rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-white"
+                />
+                <button
+                  type="button"
+                  disabled={stenoAttBusy}
+                  onClick={() => handleCheckIn('attended')}
+                  className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold cursor-pointer transition-colors disabled:opacity-60 ${
+                    curStatus === 'attended'
+                      ? 'bg-emerald-600 text-white'
+                      : 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 hover:bg-emerald-100'
+                  }`}
+                >
+                  {curStatus === 'attended' ? 'Attended ✓' : 'Attended'}
+                </button>
+                <button
+                  type="button"
+                  disabled={stenoAttBusy}
+                  onClick={() => handleCheckIn('missed')}
+                  className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold cursor-pointer transition-colors disabled:opacity-60 ${
+                    curStatus === 'missed'
+                      ? 'bg-rose-600 text-white'
+                      : 'bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800 hover:bg-rose-100'
+                  }`}
+                >
+                  {curStatus === 'missed' ? 'Missed' : 'Missed'}
+                </button>
+              </div>
+            ) : (
+              <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                Weekend (No offline class)
+              </span>
+            )}
+          </div>
+        );
+      })()}
+
+      {/* Smart Sunday Catch-Up Planner */}
+      {(() => {
+        const plan = buildSundayCatchUpPlan(allTasks, selectedDate, gkProgress, pyqProgress, 5);
+        const dayOfWeek = getDayOfWeekFromDate(selectedDate);
+        const showPlanner =
+          plan.totalPendingCount > 0 && (dayOfWeek === 'Saturday' || dayOfWeek === 'Sunday' || plan.totalPendingCount >= 2);
+        if (!showPlanner && !sundayPlanNotice) return null;
+        return (
+          <div className="surface-card rounded-xl border border-amber-200/80 dark:border-amber-900/60 bg-amber-50/50 dark:bg-amber-950/20 px-3.5 py-2.5 space-y-2 no-print">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="min-w-0">
+                <p className="text-xs font-bold text-amber-950 dark:text-amber-100 flex items-center gap-1.5">
+                  <CalendarClock className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+                  <span>
+                    Smart Sunday Catch-Up Buffer ({plan.sundayDate}) — {plan.totalPendingCount} pending this week
+                  </span>
+                </p>
+                <p className="text-[11px] text-amber-800/80 dark:text-amber-200/80">
+                  Ranked by exam priority (Q1 first)
+                  {plan.nextGkDay ? ` · Next unchecked 30-Day GK: Day ${String(plan.nextGkDay).padStart(2, '0')}` : ''}
+                  {plan.pendingPyqCount > 0 ? ` · ${plan.pendingPyqCount} partial PYQ shift${plan.pendingPyqCount > 1 ? 's' : ''}` : ''}
+                </p>
+              </div>
+              {plan.items.length > 0 && (
+                <button
+                  type="button"
+                  disabled={sundayPlanBusy}
+                  onClick={async () => {
+                    if (sundayPlanLockRef.current) return;
+                    sundayPlanLockRef.current = true;
+                    setSundayPlanBusy(true);
+                    setSundayPlanNotice(null);
+                    try {
+                      let moved = 0;
+                      for (const item of plan.items) {
+                        if (item.date === plan.sundayDate) continue;
+                        await onAdjustTask(item.id, {
+                          mode: 'custom',
+                          targetDate: plan.sundayDate,
+                        });
+                        moved += 1;
+                      }
+                      setSundayPlanNotice(
+                        moved > 0
+                          ? `Moved top ${moved} priority task${moved > 1 ? 's' : ''} into Sunday Catch-Up Buffer (${plan.sundayDate}).`
+                          : `Top priority tasks are already queued on ${plan.sundayDate}.`
+                      );
+                    } finally {
+                      sundayPlanLockRef.current = false;
+                      setSundayPlanBusy(false);
+                    }
+                  }}
+                  className="px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-semibold disabled:opacity-60 cursor-pointer shrink-0"
+                >
+                  {sundayPlanBusy ? 'Scheduling…' : `Move Top ${plan.items.length} to Sunday`}
+                </button>
+              )}
+            </div>
+            {sundayPlanNotice && (
+              <p className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
+                {sundayPlanNotice}
+              </p>
+            )}
+            {plan.items.length > 0 && (
+              <div className="flex flex-wrap gap-1.5">
+                {plan.items.map((item) => (
+                  <span
+                    key={item.id}
+                    className="px-2 py-0.5 rounded-md bg-white/80 dark:bg-slate-900/80 border border-amber-200/70 dark:border-amber-800/60 text-[11px] text-slate-700 dark:text-slate-200 max-w-xs truncate"
+                  >
+                    <strong className="text-amber-700 dark:text-amber-400">{item.priority}</strong> · {item.subject}: {item.taskName}
+                  </span>
+                ))}
+              </div>
+            )}
+          </div>
+        );
+      })()}
+
       {/* Pre-Exam 7-Day Taper & Sleep Lock Banner (when 4-7 days left) */}
       {taperStatus?.active && !examDayMode?.active && (
         <div className="p-3.5 rounded-xl bg-indigo-50/90 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-900 space-y-1.5 no-print">
@@ -1348,7 +1751,171 @@ export const DailyScheduleView: React.FC<DailyScheduleViewProps> = ({
               style={{ width: `${percent}%` }}
             />
           </div>
+          <div className="flex flex-wrap items-center gap-2 pt-1 no-print">
+            {showStenoTools && (
+              <a
+                href={RP_SKILL_URL}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="px-2.5 py-1 rounded-lg border border-indigo-200 dark:border-indigo-900/60 bg-indigo-50/70 dark:bg-indigo-950/30 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100 dark:hover:bg-indigo-950/60 text-[11px] font-semibold inline-flex items-center gap-1.5 transition-colors"
+              >
+                <span>Open RP Skill</span>
+                <ExternalLink className="w-3 h-3 opacity-75" />
+              </a>
+            )}
+            <a
+              href={TESTBOOK_URL}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="px-2.5 py-1 rounded-lg border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/70 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-950/60 text-[11px] font-semibold inline-flex items-center gap-1.5 transition-colors"
+            >
+              <span>Open Testbook</span>
+              <ExternalLink className="w-3 h-3 opacity-75" />
+            </a>
+            {onToggleAutoCarryOverdue && (
+              <button
+                type="button"
+                onClick={() => onToggleAutoCarryOverdue(!autoCarryOverdue)}
+                title="Automatically shift any unfinished task from previous days forward to Today until finished"
+                className={`ml-auto px-2.5 py-1 rounded-lg border text-[11px] font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
+                  autoCarryOverdue
+                    ? 'border-indigo-200 dark:border-indigo-800 bg-indigo-50/70 dark:bg-indigo-950/30 text-indigo-700 dark:text-indigo-300'
+                    : 'border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400'
+                }`}
+              >
+                <RotateCcw className="w-3 h-3" />
+                <span>Auto-Shift Unfinished: {autoCarryOverdue ? 'ON' : 'OFF'}</span>
+              </button>
+            )}
+          </div>
         </div>
+
+        {/* 1-Row Inline Result Logger (auto-opens when marking a Mock or RP Skill task Completed) */}
+        {resultPrompt && onQuickLogResult && (
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              if (resultSavingRef.current) return;
+              resultSavingRef.current = true;
+              setResSaving(true);
+              try {
+                const msg =
+                  resultPrompt.kind === 'mock'
+                    ? await onQuickLogResult(resultPrompt.task, {
+                        kind: 'mock',
+                        eng: Number(resEng) || 0,
+                        reas: Number(resReas) || 0,
+                        gk: Number(resGk) || 0,
+                      })
+                    : await onQuickLogResult(resultPrompt.task, {
+                        kind: 'skill',
+                        wpm: Number(resWpm) || 0,
+                        errorPct: Number(resErrPct) || 0,
+                      });
+                setAdjustBanner({ text: msg });
+                setResultPrompt(null);
+                setResEng('');
+                setResReas('');
+                setResGk('');
+                setResWpm('');
+                setResErrPct('');
+              } catch (err) {
+                setAdjustBanner({
+                  text: err instanceof Error ? err.message : 'Unable to save result to tracker.',
+                });
+              } finally {
+                resultSavingRef.current = false;
+                setResSaving(false);
+              }
+            }}
+            className="pt-2.5 border-t border-slate-100 dark:border-slate-800 flex flex-wrap items-center gap-2 no-print"
+          >
+            <span className="text-[11px] font-semibold text-slate-700 dark:text-slate-200 truncate max-w-[220px]">
+              Log {resultPrompt.kind === 'mock' ? 'Mock Score' : 'Skill Result'}:{' '}
+              <span className="font-normal text-slate-500">{resultPrompt.task.taskName}</span>
+            </span>
+            {resultPrompt.kind === 'mock' ? (
+              <>
+                <input
+                  type="number"
+                  step="0.25"
+                  min={0}
+                  max={100}
+                  value={resEng}
+                  onChange={(e) => setResEng(e.target.value)}
+                  placeholder="Eng"
+                  aria-label="English marks"
+                  className="w-16 px-2 py-1 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-white"
+                />
+                <input
+                  type="number"
+                  step="0.25"
+                  min={0}
+                  max={100}
+                  value={resReas}
+                  onChange={(e) => setResReas(e.target.value)}
+                  placeholder="Reas"
+                  aria-label="Reasoning marks"
+                  className="w-16 px-2 py-1 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-white"
+                />
+                <input
+                  type="number"
+                  step="0.25"
+                  min={0}
+                  max={100}
+                  value={resGk}
+                  onChange={(e) => setResGk(e.target.value)}
+                  placeholder="GK"
+                  aria-label="GK marks"
+                  className="w-16 px-2 py-1 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-white"
+                />
+                <span className="text-[11px] font-mono font-semibold accent-text">
+                  = {((Number(resEng) || 0) + (Number(resReas) || 0) + (Number(resGk) || 0)).toFixed(2)}
+                </span>
+              </>
+            ) : (
+              <>
+                <input
+                  type="number"
+                  min={1}
+                  max={250}
+                  required
+                  value={resWpm}
+                  onChange={(e) => setResWpm(e.target.value)}
+                  placeholder="WPM"
+                  aria-label="Words per minute"
+                  className="w-20 px-2 py-1 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-white"
+                />
+                <input
+                  type="number"
+                  step="0.1"
+                  min={0}
+                  max={100}
+                  value={resErrPct}
+                  onChange={(e) => setResErrPct(e.target.value)}
+                  placeholder="Err %"
+                  aria-label="Error percentage"
+                  className="w-20 px-2 py-1 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-white"
+                />
+              </>
+            )}
+            <button
+              type="submit"
+              disabled={resSaving}
+              className="btn-accent px-3 py-1 rounded-lg text-[11px] font-semibold cursor-pointer disabled:opacity-50"
+            >
+              {resSaving ? 'Saving…' : 'Save to Tracker'}
+            </button>
+            <button
+              type="button"
+              onClick={() => setResultPrompt(null)}
+              aria-label="Skip result logging"
+              className="p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </form>
+        )}
 
         {practiceSplit.totalMins > 0 && (
           <div className="pt-2 border-t border-slate-100 dark:border-slate-800 space-y-1.5">
@@ -1726,9 +2293,25 @@ export const DailyScheduleView: React.FC<DailyScheduleViewProps> = ({
                         <select
                           id={`status-${task.id}`}
                           value={task.status}
-                          onChange={(e) =>
-                            onUpdateTask(task.id, { status: e.target.value as TaskStatus })
-                          }
+                          onChange={(e) => {
+                            const nextStatus = e.target.value as TaskStatus;
+                            onUpdateTask(task.id, { status: nextStatus });
+                            if (
+                              nextStatus === 'Completed' &&
+                              task.status !== 'Completed' &&
+                              onQuickLogResult
+                            ) {
+                              const kind = detectTaskResultKind(task);
+                              if (kind) {
+                                setResEng('');
+                                setResReas('');
+                                setResGk('');
+                                setResWpm('');
+                                setResErrPct('');
+                                setResultPrompt({ task, kind });
+                              }
+                            }
+                          }}
                           className={`text-xs font-medium rounded-lg px-2.5 py-1.5 border transition-colors focus:outline-none focus:ring-2 focus:ring-indigo-500 ${
                             task.status === 'Completed'
                               ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-900 text-emerald-700 dark:text-emerald-300'
@@ -2464,7 +3047,9 @@ export const DailyScheduleView: React.FC<DailyScheduleViewProps> = ({
             <form
               onSubmit={async (e) => {
                 e.preventDefault();
+                if (goalSubmittingRef.current) return;
                 setGoalError(null);
+                goalSubmittingRef.current = true;
                 setGoalSubmitting(true);
                 try {
                   if (goalQueue.length > 0 && onCreateGoalRangeBatch) {
@@ -2519,6 +3104,7 @@ export const DailyScheduleView: React.FC<DailyScheduleViewProps> = ({
                 } catch (err) {
                   setGoalError(err instanceof Error ? err.message : 'Failed to schedule goal range.');
                 } finally {
+                  goalSubmittingRef.current = false;
                   setGoalSubmitting(false);
                 }
               }}

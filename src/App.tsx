@@ -42,7 +42,9 @@ import type { RevisionDeckSubTab } from './components/ToolsViews';
 import {
   authApi,
   clearApiCache,
+  getAuthToken,
   groupsApi,
+  isAppsScriptBackend,
   setAuthToken,
   setUnauthorizedHandler,
   StudyGroupWithMembership,
@@ -53,14 +55,17 @@ import {
   DailyReflection,
   DailyTask,
   MockExamTemplateId,
+  RpSkillLogEntry,
   SharedRoutineBundle,
   StudyGroup,
   StudyHubExtras,
+  TestbookMockEntry,
   UserProfile,
 } from './types/study';
 import { autoSyncCompletedTask, computePyqSummary } from './data/pyqCatalog';
 import { AmbientSoundMode, audioStudio } from './utils/audioStudio';
 import {
+  addDaysISO,
   computeGkStats,
   formatTime12h,
   getLocalDateISO,
@@ -72,6 +77,7 @@ import {
   computePreExamTaper,
   computeWeeklySummary,
   createDefaultExtras,
+  getMockExamTemplate,
   isStenoTargetExam,
   OFFICIAL_PORTALS,
   RP_SKILL_URL,
@@ -228,6 +234,7 @@ export default function App() {
   const [ambientMode, setAmbientMode] = useState<AmbientSoundMode>('off');
   const [alarmToast, setAlarmToast] = useState<string | null>(null);
   const alertedSlotsRef = useRef<Set<string>>(new Set());
+  const autoCarryRanForDateRef = useRef<string>('');
 
   const [zenMode, setZenMode] = useState(false);
   const [eyeBreakToast, setEyeBreakToast] = useState(false);
@@ -742,14 +749,15 @@ export default function App() {
     setLoadingWorkspace(true);
     setWorkspaceLoadError(null);
     try {
-      const [ws, grpRes] = await Promise.all([
-        workspaceApi.getWorkspace(),
-        groupsApi.listGroups(getTodayISO()).catch(() => ({ groups: [] })),
-      ]);
+      const ws = await workspaceApi.getWorkspace();
       setWorkspace(ws);
       setScratchpadDraft(ws.scratchpad || '');
       setDriveUrlDraft(ws.extras?.customDriveUrl || '');
-      setUserGroups(grpRes.groups.filter((g) => g.isMember));
+      // Fetch group memberships asynchronously so Apps Script LockService serialization never delays workspace render.
+      groupsApi
+        .listGroups(getTodayISO())
+        .then((grpRes) => setUserGroups(grpRes.groups.filter((g) => g.isMember)))
+        .catch(() => setUserGroups([]));
 
       // Hydrate user's server-saved UI preferences cleanly into memory.
       if (ws.extras?.uiTheme === 'dark' || ws.extras?.uiTheme === 'light') {
@@ -766,6 +774,32 @@ export default function App() {
       }
       if (typeof ws.extras?.uiEyeBreak === 'boolean') {
         setEyeBreakEnabled(ws.extras.uiEyeBreak);
+      }
+
+      // Automatically shift unfinished previous-day tasks forward until completed (once per day/session).
+      const todayIso = getTodayISO();
+      const autoCarryOn = ws.extras?.autoCarryOverdue !== false;
+      const hasOverdue = (ws.tasks || []).some(
+        (t) => /^\d{4}-\d{2}-\d{2}$/.test(t.date) && t.date < todayIso && t.status !== 'Completed'
+      );
+      if (autoCarryOn && hasOverdue && autoCarryRanForDateRef.current !== todayIso) {
+        autoCarryRanForDateRef.current = todayIso;
+        const carriedRes = await workspaceApi
+          .carryUnfinishedTasks({
+            sourceDate: addDaysISO(todayIso, -1),
+            targetDate: todayIso,
+            includeAllPrevious: true,
+          })
+          .catch(() => null);
+        if (carriedRes && carriedRes.movedCount > 0) {
+          setWorkspace(carriedRes.workspace);
+          setCanUndoShift(true);
+          setAlarmToast(carriedRes.summary);
+          window.setTimeout(
+            () => setAlarmToast((prev) => (prev === carriedRes.summary ? null : prev)),
+            6000
+          );
+        }
       }
     } catch (err) {
       setWorkspaceLoadError(
@@ -794,6 +828,11 @@ export default function App() {
   );
 
   useEffect(() => {
+    // On Apps Script, tokens live strictly in memory—skip cold-start /me round-trip when logged out.
+    if (isAppsScriptBackend() && !getAuthToken()) {
+      setCheckingSession(false);
+      return;
+    }
     let cancelled = false;
     authApi
       .me()
@@ -2285,6 +2324,70 @@ export default function App() {
                               movedCount: res.movedCount,
                             };
                           }}
+                          autoCarryOverdue={extras.autoCarryOverdue !== false}
+                          onToggleAutoCarryOverdue={async (val) => {
+                            await handleUpdateExtras({ autoCarryOverdue: val });
+                          }}
+                          onQuickLogResult={async (task, result) => {
+                            const cur = latestExtrasRef.current;
+                            if (result.kind === 'mock') {
+                              const tpl = getMockExamTemplate(cur.mockTemplateId || 'ssc-steno');
+                              const total = Number(
+                                (result.eng + result.reas + result.gk).toFixed(2)
+                              );
+                              const existingLogs = cur.mockLogs || [];
+                              const entry: TestbookMockEntry = {
+                                id: `mock-${Date.now()}`,
+                                date: task.date || getTodayISO(),
+                                title:
+                                  task.taskName.trim().slice(0, 60) ||
+                                  `${tpl.shortLabel} #${existingLogs.length + 1}`,
+                                templateId: tpl.id,
+                                totalMax: tpl.totalMax,
+                                eng: result.eng,
+                                reas: result.reas,
+                                gk: result.gk,
+                                total,
+                                percentile: 0,
+                                wrongCount: 0,
+                                guessedCount: 0,
+                                negativePerWrong: tpl.negativePerWrong,
+                                mistakes: {
+                                  silly: 0,
+                                  timePressure: 0,
+                                  blindGuess: 0,
+                                  conceptGap: 0,
+                                },
+                                weakTopics: [],
+                                testUrl: normalizeSafeUrl(task.refLink || '') || TESTBOOK_URL,
+                              };
+                              await handleUpdateExtras({ mockLogs: [...existingLogs, entry] });
+                              const msg = `Logged mock score ${total}/${tpl.totalMax} to Mock Tracker.`;
+                              setAlarmToast(msg);
+                              window.setTimeout(
+                                () => setAlarmToast((prev) => (prev === msg ? null : prev)),
+                                4000
+                              );
+                              return msg;
+                            }
+                            const existingRp = cur.rpSkillLogs || [];
+                            const rpEntry: RpSkillLogEntry = {
+                              id: `rp-${Date.now()}`,
+                              date: task.date || getTodayISO(),
+                              wpm: result.wpm,
+                              errorPct: result.errorPct,
+                              passageType: task.taskName.trim().slice(0, 50) || 'Skill Drill',
+                              notes: 'Auto-logged from Today',
+                            };
+                            await handleUpdateExtras({ rpSkillLogs: [...existingRp, rpEntry] });
+                            const msg = `Logged ${result.wpm} WPM (${result.errorPct}% err) to Skill Tracker.`;
+                            setAlarmToast(msg);
+                            window.setTimeout(
+                              () => setAlarmToast((prev) => (prev === msg ? null : prev)),
+                              4000
+                            );
+                            return msg;
+                          }}
                           examDayMode={computeExamDayMode(workspace.exams, getTodayISO())}
                           examBagChecklist={(() => {
                             const mode = computeExamDayMode(workspace.exams, getTodayISO());
@@ -2315,6 +2418,34 @@ export default function App() {
                           onNavigateAnalytics={() => {
                             setActiveSection('study');
                             openStudySubTab('analytics');
+                          }}
+                          stenoAttendance={extras.stenoAttendance || []}
+                          pyqProgress={extras.pyqProgress || {}}
+                          onLogStenoAttendance={async (date, status, topic) => {
+                            const existing = Array.isArray(latestExtrasRef.current.stenoAttendance)
+                              ? latestExtrasRef.current.stenoAttendance
+                              : [];
+                            const next = existing.filter((e) => e.date !== date);
+                            next.push({
+                              date,
+                              status,
+                              topic: (topic || '').trim().slice(0, 120) || undefined,
+                              updatedAt: new Date().toISOString(),
+                            });
+                            next.sort((a, b) => a.date.localeCompare(b.date));
+                            await handleUpdateExtras({ stenoAttendance: next });
+                          }}
+                          examForms={extras.examForms || []}
+                          pinnedExamTitle={workspace.pinnedExamTitle}
+                          preferredExamShift={extras.preferredExamShift || 'morning'}
+                          examShiftStart={extras.examShiftStart || '09:00'}
+                          examShiftEnd={extras.examShiftEnd || '11:00'}
+                          onUpdateExamShift={async (patch) => {
+                            await handleUpdateExtras(patch);
+                          }}
+                          onNavigateExams={() => {
+                            setActiveSection('study');
+                            openStudySubTab('exams');
                           }}
                         />
                       )}

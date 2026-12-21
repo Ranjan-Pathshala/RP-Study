@@ -29,6 +29,7 @@ import { PDF_ROUTINE_PRESETS } from './src/data/pdfRoutines';
 import {
   buildGoalRangeTasks,
   buildMultiSubjectGoalPlans,
+  carryAllOverdueTasks,
   carryUnfinishedTasks,
   cleanTimeDisplay,
   compressToEmergencyDay,
@@ -45,6 +46,7 @@ import {
   hasTimeConflict,
   normalizeSafeUrl,
   rebalanceGoalPlanTasks,
+  resolveCanonicalCaseId,
   shiftDayRoutine,
   shiftSingleTask,
   SingleAdjustMode,
@@ -202,6 +204,12 @@ const ALLOWED_EXTRAS_KEYS = new Set<string>([
   'pyqPyctProgress',
   'pyqMatrixProgress',
   'pyqWeeklyLogs',
+  'customPyqShifts',
+  'autoCarryOverdue',
+  'stenoAttendance',
+  'preferredExamShift',
+  'examShiftStart',
+  'examShiftEnd',
   'dailyStartTimes',
   'weeklySubjectTargets',
 ]);
@@ -246,8 +254,16 @@ function sanitizeExtrasPatch(rawPatch: unknown): Partial<StudyHubExtras> {
       clean[key] = typeof val === 'string' && VALID_UI_ACCENTS.has(val) ? val : 'indigo';
     } else if (key === 'uiLang') {
       clean[key] = val === 'hi' ? 'hi' : 'en';
-    } else if (key === 'uiAlarms' || key === 'uiEyeBreak') {
+    } else if (key === 'uiAlarms' || key === 'uiEyeBreak' || key === 'autoCarryOverdue') {
       clean[key] = Boolean(val);
+    } else if (key === 'pyqWeeklyLogs' || key === 'customPyqShifts' || key === 'stenoAttendance') {
+      clean[key] = Array.isArray(val) ? val : [];
+    } else if (key === 'preferredExamShift') {
+      clean[key] =
+        val === 'afternoon' || val === 'evening' || val === 'custom' ? val : 'morning';
+    } else if (key === 'examShiftStart' || key === 'examShiftEnd') {
+      const s = String(val || '').trim();
+      clean[key] = /^\d{2}:\d{2}$/.test(s) ? s : key === 'examShiftStart' ? '09:00' : '11:00';
     } else if (key === 'mockLogs' && Array.isArray(val)) {
       clean[key] = val.slice(0, 500).map((item) => {
         if (!item || typeof item !== 'object') return item;
@@ -444,6 +460,18 @@ function getUserWorkspace(userId: string): UserWorkspace {
         (ws.extras as unknown as Record<string, unknown>)[key] = val;
         patched = true;
       }
+    }
+    if (!Array.isArray(ws.extras.pyqWeeklyLogs)) {
+      ws.extras.pyqWeeklyLogs = [];
+      patched = true;
+    }
+    if (!Array.isArray(ws.extras.customPyqShifts)) {
+      ws.extras.customPyqShifts = [];
+      patched = true;
+    }
+    if (!Array.isArray(ws.extras.stenoAttendance)) {
+      ws.extras.stenoAttendance = [];
+      patched = true;
     }
     if (patched) saveDatabase(db);
   }
@@ -668,8 +696,8 @@ app.post('/api/auth/signup', (req: Request, res: Response) => {
     res.status(400).json({ error: 'Please enter a valid email address.' });
     return;
   }
-  if (password.length < 6 || password.length > 128) {
-    res.status(400).json({ error: 'Password must be between 6 and 128 characters long.' });
+  if (password.length < 8 || password.length > 128) {
+    res.status(400).json({ error: 'Password must be between 8 and 128 characters long.' });
     return;
   }
   if (db.users.some((u) => u.email === email)) {
@@ -768,9 +796,9 @@ app.post('/api/auth/reset-password', (req: Request, res: Response) => {
   const code = String(req.body?.code || '').trim();
   const newPassword = String(req.body?.newPassword || '');
 
-  if (!email || !/^\d{6}$/.test(code) || newPassword.length < 6 || newPassword.length > 128) {
+  if (!email || !/^\d{6}$/.test(code) || newPassword.length < 8 || newPassword.length > 128) {
     res.status(400).json({
-      error: 'Email, valid 6-digit reset code, and a new password (6–128 chars) are required.',
+      error: 'Email, valid 6-digit reset code, and a new password (8–128 chars) are required.',
     });
     return;
   }
@@ -885,6 +913,15 @@ app.post('/api/tasks', requireAuth, (req: AuthedRequest, res: Response) => {
   const rawLink = req.body?.linkedTracker;
   const validLinkKinds = new Set(['pyq-shift', 'pyq-pyct', 'pyq-pyst', 'gk-day', 'syllabus']);
   const validLinkSections = new Set(['english', 'reasoning', 'ga', 'full']);
+  const validMultiSections = new Set(['english', 'reasoning', 'ga']);
+  const rawSections: unknown[] = Array.isArray(rawLink?.sections) ? rawLink.sections : [];
+  const safeSections = Array.from(
+    new Set(
+      rawSections
+        .map((s) => String(s || '').trim())
+        .filter((s): s is 'english' | 'reasoning' | 'ga' => validMultiSections.has(s))
+    )
+  );
   const safeLinkedTracker: DailyTask['linkedTracker'] =
     rawLink &&
     typeof rawLink === 'object' &&
@@ -896,6 +933,7 @@ app.post('/api/tasks', requireAuth, (req: AuthedRequest, res: Response) => {
           section: validLinkSections.has(String(rawLink.section))
             ? rawLink.section
             : undefined,
+          sections: safeSections.length > 0 ? safeSections : undefined,
           label: rawLink.label ? String(rawLink.label).trim().slice(0, 120) : undefined,
         }
       : undefined;
@@ -922,19 +960,32 @@ app.post('/api/tasks/carry-unfinished', requireAuth, (req: AuthedRequest, res: R
   const ws = getUserWorkspace(req.user!.id);
   const sourceDate = String(req.body?.sourceDate || '').trim();
   const targetDate = String(req.body?.targetDate || '').trim();
+  const includeAllPrevious = Boolean(req.body?.includeAllPrevious);
   const preferredStart = req.body?.preferredStart
     ? cleanTimeDisplay(String(req.body.preferredStart))
     : undefined;
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(sourceDate) || !/^\d{4}-\d{2}-\d{2}$/.test(targetDate)) {
+  if (
+    !/^\d{4}-\d{2}-\d{2}$/.test(targetDate) ||
+    (!includeAllPrevious && !/^\d{4}-\d{2}-\d{2}$/.test(sourceDate))
+  ) {
     res.status(400).json({ error: 'Valid sourceDate and targetDate (YYYY-MM-DD) are required.' });
     return;
   }
-  saveUndoSnapshot(req.user!.id, ws, `carry unfinished (${sourceDate} -> ${targetDate})`);
-  const result = carryUnfinishedTasks(ws.tasks, sourceDate, targetDate, preferredStart);
+  saveUndoSnapshot(
+    req.user!.id,
+    ws,
+    includeAllPrevious
+      ? `auto-carry overdue -> ${targetDate}`
+      : `carry unfinished (${sourceDate} -> ${targetDate})`
+  );
+  const result = includeAllPrevious
+    ? carryAllOverdueTasks(ws.tasks, targetDate, preferredStart)
+    : carryUnfinishedTasks(ws.tasks, sourceDate, targetDate, preferredStart);
   ws.tasks = result.tasks;
   saveDatabase(db);
   res.json({
     movedCount: result.movedCount,
+    fromDates: 'fromDates' in result ? result.fromDates : [sourceDate],
     targetDate: result.targetDate,
     summary: result.summary,
     workspace: ws,
@@ -1552,7 +1603,7 @@ app.delete('/api/routine/cases/:id', requireAuth, (req: AuthedRequest, res: Resp
 
 app.post('/api/routine/apply-preset', requireAuth, (req: AuthedRequest, res: Response) => {
   const ws = getUserWorkspace(req.user!.id);
-  const caseId = String(req.body?.caseId || '').trim();
+  const caseId = resolveCanonicalCaseId(String(req.body?.caseId || ''));
   const date = String(req.body?.date || todayISO()).trim();
   const includeBreaks = Boolean(req.body?.includeBreaks);
   const resetToDefault = Boolean(req.body?.resetToDefault);
@@ -2169,6 +2220,8 @@ function formatGroupForUser(
     leaderboard: isMember ? computeGroupLeaderboard(group, dateStr) : [],
     checkIns: isMember ? (group.checkIns || []).filter((c) => c.date === dateStr) : [],
     weeklyChallenge: isMember ? group.weeklyChallenge || null : null,
+    dailyChallenge: isMember ? group.dailyChallenge || null : null,
+    shiftComparisons: isMember ? (group.shiftComparisons || []).slice(0, 100) : [],
     sharedResources: isMember ? group.sharedResources || [] : [],
     callAttendance: isMember ? (group.callAttendance || []).slice(0, 30) : [],
     polls: isMember ? group.polls || [] : [],
@@ -2568,6 +2621,124 @@ app.post('/api/groups/:id/challenge/increment', requireAuth, (req: AuthedRequest
     type: 'group:challenge_updated',
     groupId: group.id,
     weeklyChallenge: group.weeklyChallenge,
+  });
+  res.json({ group: formatGroupForUser(group, req.user!.id) });
+});
+
+app.put('/api/groups/:id/daily-challenge', requireAuth, (req: AuthedRequest, res: Response) => {
+  const group = db.groups.find((g) => g.id === req.params.id);
+  if (!group || !group.members.some((m) => m.userId === req.user!.id)) {
+    res.status(403).json({ error: 'Join this group first to set today’s shared challenge.' });
+    return;
+  }
+  const title = String(req.body?.title || '').trim().slice(0, 140);
+  if (!title) {
+    res.status(400).json({ error: 'Challenge title is required.' });
+    return;
+  }
+  const rawDate = String(req.body?.date || todayISO()).trim();
+  const date = /^\d{4}-\d{2}-\d{2}$/.test(rawDate) ? rawDate : todayISO();
+  const rawType = String(req.body?.targetType || 'pyq');
+  const targetType: 'pyq' | 'mock' | 'custom' =
+    rawType === 'mock' ? 'mock' : rawType === 'custom' ? 'custom' : 'pyq';
+  const maxScore = Math.max(1, Math.min(500, Math.round(Number(req.body?.maxScore) || 200)));
+  const reuseExisting =
+    group.dailyChallenge &&
+    group.dailyChallenge.date === date &&
+    group.dailyChallenge.title === title;
+  group.dailyChallenge = {
+    id: reuseExisting ? group.dailyChallenge!.id : `dc_${crypto.randomBytes(4).toString('hex')}`,
+    date,
+    title,
+    targetType,
+    maxScore,
+    setBy: req.user!.name,
+    updatedAt: new Date().toISOString(),
+    submissions: reuseExisting ? group.dailyChallenge!.submissions : [],
+  };
+  saveDatabase(db);
+  broadcastToGroup(group.id, {
+    type: 'group:daily_challenge_updated',
+    groupId: group.id,
+    dailyChallenge: group.dailyChallenge,
+  });
+  res.json({ group: formatGroupForUser(group, req.user!.id) });
+});
+
+app.post('/api/groups/:id/daily-challenge/submit', requireAuth, (req: AuthedRequest, res: Response) => {
+  const group = db.groups.find((g) => g.id === req.params.id);
+  if (!group || !group.members.some((m) => m.userId === req.user!.id)) {
+    res.status(403).json({ error: 'Join this group first to log daily challenge progress.' });
+    return;
+  }
+  if (!group.dailyChallenge) {
+    res.status(400).json({ error: 'No active daily challenge yet.' });
+    return;
+  }
+  const completed = req.body?.completed !== false;
+  const rawScore = req.body?.score;
+  const hasScore = rawScore !== undefined && rawScore !== null && String(rawScore).trim() !== '';
+  const score = hasScore
+    ? Math.max(0, Math.min(group.dailyChallenge.maxScore, Number(rawScore) || 0))
+    : undefined;
+  const note = String(req.body?.note || '').trim().slice(0, 120);
+  const subs = (group.dailyChallenge.submissions || []).filter((s) => s.userId !== req.user!.id);
+  subs.push({
+    userId: req.user!.id,
+    userName: req.user!.name,
+    completed,
+    score,
+    maxScore: group.dailyChallenge.maxScore,
+    note: note || undefined,
+    submittedAt: new Date().toISOString(),
+  });
+  group.dailyChallenge.submissions = subs;
+  group.dailyChallenge.updatedAt = new Date().toISOString();
+  saveDatabase(db);
+  broadcastToGroup(group.id, {
+    type: 'group:daily_challenge_updated',
+    groupId: group.id,
+    dailyChallenge: group.dailyChallenge,
+  });
+  res.json({ group: formatGroupForUser(group, req.user!.id) });
+});
+
+app.post('/api/groups/:id/shift-comparisons', requireAuth, (req: AuthedRequest, res: Response) => {
+  const group = db.groups.find((g) => g.id === req.params.id);
+  if (!group || !group.members.some((m) => m.userId === req.user!.id)) {
+    res.status(403).json({ error: 'Join this group first to compare shift scores.' });
+    return;
+  }
+  const shiftLabel = String(req.body?.shiftLabel || '').trim().slice(0, 100);
+  if (!shiftLabel) {
+    res.status(400).json({ error: 'Shift name is required.' });
+    return;
+  }
+  const eng = Math.max(0, Math.min(100, Number(req.body?.eng) || 0));
+  const reas = Math.max(0, Math.min(50, Number(req.body?.reas) || 0));
+  const gk = Math.max(0, Math.min(50, Number(req.body?.gk) || 0));
+  const total = Number((eng + reas + gk).toFixed(2));
+  const normKey = shiftLabel.toLowerCase();
+  const existing = (group.shiftComparisons || []).filter(
+    (e) => !(e.userId === req.user!.id && e.shiftLabel.trim().toLowerCase() === normKey)
+  );
+  existing.unshift({
+    id: `sc_${crypto.randomBytes(4).toString('hex')}`,
+    shiftLabel,
+    userId: req.user!.id,
+    userName: req.user!.name,
+    eng,
+    reas,
+    gk,
+    total,
+    updatedAt: new Date().toISOString(),
+  });
+  group.shiftComparisons = existing.slice(0, 100);
+  saveDatabase(db);
+  broadcastToGroup(group.id, {
+    type: 'group:shift_comparison_updated',
+    groupId: group.id,
+    shiftComparisons: group.shiftComparisons,
   });
   res.json({ group: formatGroupForUser(group, req.user!.id) });
 });
@@ -2976,6 +3147,42 @@ app.post('/api/groups/:id/travel-tag', requireAuth, (req: AuthedRequest, res: Re
   ];
   saveDatabase(db);
   res.json({ group: formatGroupForUser(group, req.user!.id) });
+});
+
+app.post('/api/groups/:id/leave', requireAuth, (req: AuthedRequest, res: Response) => {
+  const group = db.groups.find((g) => g.id === req.params.id);
+  if (!group) {
+    res.status(404).json({ error: 'Study group not found.' });
+    return;
+  }
+  if (!group.members.some((m) => m.userId === req.user!.id)) {
+    res.status(403).json({ error: 'You are not a member of this group.' });
+    return;
+  }
+  if (group.adminId === req.user!.id) {
+    res.status(400).json({ error: 'Admins should delete the group instead of leaving.' });
+    return;
+  }
+  group.members = group.members.filter((m) => m.userId !== req.user!.id);
+  saveDatabase(db);
+  res.json({ ok: true });
+});
+
+app.delete('/api/groups/:id', requireAuth, (req: AuthedRequest, res: Response) => {
+  const group = db.groups.find((g) => g.id === req.params.id);
+  if (!group) {
+    res.status(404).json({ error: 'Study group not found.' });
+    return;
+  }
+  if (group.adminId !== req.user!.id) {
+    res.status(403).json({ error: 'Only the group admin can delete this group.' });
+    return;
+  }
+  db.groups = db.groups.filter((g) => g.id !== group.id);
+  delete db.messages[group.id];
+  activeCalls.delete(group.id);
+  saveDatabase(db);
+  res.json({ ok: true });
 });
 
 app.get('/api/groups/:id/messages', requireAuth, (req: AuthedRequest, res: Response) => {

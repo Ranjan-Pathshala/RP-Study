@@ -14,6 +14,7 @@ import {
   Handshake,
   Headphones,
   Link2,
+  LogOut,
   Maximize2,
   Megaphone,
   Mic,
@@ -25,6 +26,7 @@ import {
   Plus,
   QrCode,
   Radio,
+  RefreshCw,
   Send,
   Share2,
   Sunrise,
@@ -156,6 +158,28 @@ export const StudyGroupsView: React.FC<StudyGroupsViewProps> = ({
   const [sprintBusy, setSprintBusy] = useState(false);
   const [editingMeetLink, setEditingMeetLink] = useState(false);
   const [meetLinkDraft, setMeetLinkDraft] = useState('');
+  const [refreshingGroup, setRefreshingGroup] = useState(false);
+  const [groupActionBusy, setGroupActionBusy] = useState(false);
+  const [confirmGroupAction, setConfirmGroupAction] = useState<'leave' | 'delete' | null>(null);
+  const [busyActions, setBusyActions] = useState<Record<string, boolean>>({});
+  const actionLockRef = useRef<Set<string>>(new Set());
+
+  const runLocked = useCallback(async (key: string, fn: () => Promise<void>) => {
+    if (actionLockRef.current.has(key)) return;
+    actionLockRef.current.add(key);
+    setBusyActions((prev) => ({ ...prev, [key]: true }));
+    try {
+      await fn();
+    } finally {
+      actionLockRef.current.delete(key);
+      setBusyActions((prev) => {
+        if (!prev[key]) return prev;
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
+    }
+  }, []);
 
   const wsRef = useRef<WebSocket | null>(null);
   const localStreamRef = useRef<MediaStream | null>(null);
@@ -218,6 +242,7 @@ export const StudyGroupsView: React.FC<StudyGroupsViewProps> = ({
 
   // Load messages when selecting a member group
   useEffect(() => {
+    setConfirmGroupAction(null);
     if (!selectedGroup || !selectedGroup.isMember) {
       setMessages([]);
       return;
@@ -306,21 +331,27 @@ export const StudyGroupsView: React.FC<StudyGroupsViewProps> = ({
     if (!token) return;
 
     if (isAppsScriptBackend()) {
+      let pollingBusy = false;
+      let disposed = false;
       const intervalId = window.setInterval(async () => {
-        if (document.visibilityState !== 'visible') return;
+        if (disposed || pollingBusy || document.visibilityState !== 'visible') return;
+        pollingBusy = true;
         const activeId = selectedGroupIdRef.current;
         try {
           const listRes = await groupsApi.listGroups(selectedDate);
-          setGroups(listRes.groups);
-          if (activeId) {
+          if (!disposed) setGroups(listRes.groups);
+          if (activeId && !disposed) {
             const msgRes = await groupsApi.listMessages(activeId);
-            setMessages(msgRes.messages);
+            if (!disposed) setMessages(msgRes.messages);
           }
         } catch {
           // Ignore transient polling errors
+        } finally {
+          pollingBusy = false;
         }
-      }, 8000);
+      }, 15000);
       return () => {
+        disposed = true;
         window.clearInterval(intervalId);
       };
     }
@@ -413,6 +444,26 @@ export const StudyGroupsView: React.FC<StudyGroupsViewProps> = ({
           setGroups((prev) =>
             prev.map((g) =>
               g.id === data.groupId ? { ...g, weeklyChallenge: data.weeklyChallenge } : g
+            )
+          );
+          return;
+        }
+
+        if (data.type === 'group:daily_challenge_updated') {
+          setGroups((prev) =>
+            prev.map((g) =>
+              g.id === data.groupId ? { ...g, dailyChallenge: data.dailyChallenge || null } : g
+            )
+          );
+          return;
+        }
+
+        if (data.type === 'group:shift_comparison_updated') {
+          setGroups((prev) =>
+            prev.map((g) =>
+              g.id === data.groupId
+                ? { ...g, shiftComparisons: data.shiftComparisons || [] }
+                : g
             )
           );
           return;
@@ -765,6 +816,68 @@ export const StudyGroupsView: React.FC<StudyGroupsViewProps> = ({
     }
   };
 
+  const handleRefreshGroup = async () => {
+    if (refreshingGroup) return;
+    setRefreshingGroup(true);
+    setError(null);
+    try {
+      const listRes = await groupsApi.listGroups(selectedDate);
+      setGroups(listRes.groups);
+      onGroupsChangedRef.current?.(listRes.groups);
+      if (selectedGroup?.id && selectedGroup.isMember) {
+        const msgRes = await groupsApi.listMessages(selectedGroup.id);
+        setMessages(msgRes.messages);
+      }
+      setNotice('Group synced.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to refresh group.');
+    } finally {
+      setRefreshingGroup(false);
+    }
+  };
+
+  const handleLeaveGroup = async () => {
+    if (!selectedGroup || groupActionBusy) return;
+    setGroupActionBusy(true);
+    setError(null);
+    try {
+      await groupsApi.leaveGroup(selectedGroup.id);
+      const removedId = selectedGroup.id;
+      const nextGroups = groups.filter((g) => g.id !== removedId);
+      setGroups(nextGroups);
+      onGroupsChangedRef.current?.(nextGroups);
+      setSelectedGroupId(nextGroups.find((g) => g.isMember)?.id || nextGroups[0]?.id || null);
+      setMessages([]);
+      setConfirmGroupAction(null);
+      setNotice(`Left "${selectedGroup.name}".`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to leave group.');
+    } finally {
+      setGroupActionBusy(false);
+    }
+  };
+
+  const handleDeleteGroup = async () => {
+    if (!selectedGroup || !isAdmin || groupActionBusy) return;
+    setGroupActionBusy(true);
+    setError(null);
+    try {
+      await groupsApi.deleteGroup(selectedGroup.id);
+      const removedId = selectedGroup.id;
+      const nextGroups = groups.filter((g) => g.id !== removedId);
+      setGroups(nextGroups);
+      onGroupsChangedRef.current?.(nextGroups);
+      setSelectedGroupId(nextGroups.find((g) => g.isMember)?.id || nextGroups[0]?.id || null);
+      setMessages([]);
+      setConfirmGroupAction(null);
+      setNotice(`Deleted "${selectedGroup.name}".`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to delete group.');
+    } finally {
+      setGroupActionBusy(false);
+    }
+  };
+
   const toggleMic = () => {
     const next = !micEnabled;
     localStreamRef.current?.getAudioTracks().forEach((t) => {
@@ -853,44 +966,48 @@ export const StudyGroupsView: React.FC<StudyGroupsViewProps> = ({
 
   const handleCreateGroup = async (e: React.FormEvent) => {
     e.preventDefault();
-    setError(null);
-    try {
-      const res = await groupsApi.createGroup({
-        name: newGroupName,
-        examFocus: newGroupFocus,
-        description: newGroupDesc,
-      });
-      setGroups((prev) => [res.group, ...prev]);
-      setSelectedGroupId(res.group.id);
-      setShowCreateModal(false);
-      setNewGroupName('');
-      setNewGroupDesc('');
-      setNotice(
-        `Created group "${res.group.name}". Invite code: ${res.group.inviteCode}. As admin, you can now publish your time slots.`
-      );
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to create group.');
-    }
+    await runLocked('createGroup', async () => {
+      setError(null);
+      try {
+        const res = await groupsApi.createGroup({
+          name: newGroupName,
+          examFocus: newGroupFocus,
+          description: newGroupDesc,
+        });
+        setGroups((prev) => [res.group, ...prev]);
+        setSelectedGroupId(res.group.id);
+        setShowCreateModal(false);
+        setNewGroupName('');
+        setNewGroupDesc('');
+        setNotice(
+          `Created group "${res.group.name}". Invite code: ${res.group.inviteCode}. As admin, you can now publish your time slots.`
+        );
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Unable to create group.');
+      }
+    });
   };
 
   const handleJoinByCode = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!joinCodeInput.trim()) return;
-    setError(null);
-    try {
-      const res = await groupsApi.joinGroup({ inviteCode: joinCodeInput.trim() });
-      setGroups((prev) => {
-        const exists = prev.some((g) => g.id === res.group.id);
-        return exists
-          ? prev.map((g) => (g.id === res.group.id ? res.group : g))
-          : [res.group, ...prev];
-      });
-      setSelectedGroupId(res.group.id);
-      setJoinCodeInput('');
-      setNotice(`Joined study group "${res.group.name}".`);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Invalid invite code.');
-    }
+    await runLocked('joinGroup', async () => {
+      setError(null);
+      try {
+        const res = await groupsApi.joinGroup({ inviteCode: joinCodeInput.trim() });
+        setGroups((prev) => {
+          const exists = prev.some((g) => g.id === res.group.id);
+          return exists
+            ? prev.map((g) => (g.id === res.group.id ? res.group : g))
+            : [res.group, ...prev];
+        });
+        setSelectedGroupId(res.group.id);
+        setJoinCodeInput('');
+        setNotice(`Joined study group "${res.group.name}".`);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Invalid invite code.');
+      }
+    });
   };
 
   const partialCandidateSlots = React.useMemo(() => {
@@ -964,83 +1081,90 @@ export const StudyGroupsView: React.FC<StudyGroupsViewProps> = ({
   const handleShareSlots = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedGroup) return;
-    setError(null);
-    try {
-      let payload: Record<string, unknown>;
-      if (shareMode === 'partial') {
-        const chosen = partialCandidateSlots.filter((s) => selectedShareKeys.includes(s.key));
-        if (chosen.length === 0) {
-          setError('Select at least one slot to share your partial routine.');
-          return;
-        }
-        payload = {
-          slots: chosen.map((s) => ({
-            dayOfWeek: s.dayOfWeek,
-            startTime: s.startTime,
-            endTime: s.endTime,
-            subject: s.subject,
-            taskName: s.taskName,
+    await runLocked('shareSlots', async () => {
+      setError(null);
+      try {
+        let payload: Record<string, unknown>;
+        if (shareMode === 'partial') {
+          const chosen = partialCandidateSlots.filter((s) => selectedShareKeys.includes(s.key));
+          if (chosen.length === 0) {
+            setError('Select at least one slot to share your partial routine.');
+            return;
+          }
+          payload = {
+            slots: chosen.map((s) => ({
+              dayOfWeek: s.dayOfWeek,
+              startTime: s.startTime,
+              endTime: s.endTime,
+              subject: s.subject,
+              taskName: s.taskName,
+              note: slotNote,
+            })),
+            append: partialAppendMode,
             note: slotNote,
-          })),
-          append: partialAppendMode,
-          note: slotNote,
-        };
-      } else if (shareMode === 'my-routine') {
-        payload = { mode: 'my-routine', note: slotNote };
-      } else if (shareMode === 'preset') {
-        payload = { mode: 'preset', caseId: sharePresetId, note: slotNote };
-      } else {
-        payload = {
-          mode: 'append-slot',
-          dayOfWeek: slotDay,
-          startTime: slotStart,
-          endTime: slotEnd,
-          subject: slotSubject,
-          taskName: slotTaskName,
-          note: slotNote,
-        };
+          };
+        } else if (shareMode === 'my-routine') {
+          payload = { mode: 'my-routine', note: slotNote };
+        } else if (shareMode === 'preset') {
+          payload = { mode: 'preset', caseId: sharePresetId, note: slotNote };
+        } else {
+          payload = {
+            mode: 'append-slot',
+            dayOfWeek: slotDay,
+            startTime: slotStart,
+            endTime: slotEnd,
+            subject: slotSubject,
+            taskName: slotTaskName,
+            note: slotNote,
+          };
+        }
+        const res = await groupsApi.shareSlots(selectedGroup.id, payload);
+        setGroups((prev) => prev.map((g) => (g.id === res.group.id ? res.group : g)));
+        setShowShareModal(false);
+        setSelectedShareKeys([]);
+        setNotice(
+          shareMode === 'partial'
+            ? `Shared ${Array.isArray(payload.slots) ? payload.slots.length : 0} selected slot(s) with ${selectedGroup.name}.`
+            : 'Published shared time slots to all group members.'
+        );
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Could not publish time slots.');
       }
-      const res = await groupsApi.shareSlots(selectedGroup.id, payload);
-      setGroups((prev) => prev.map((g) => (g.id === res.group.id ? res.group : g)));
-      setShowShareModal(false);
-      setSelectedShareKeys([]);
-      setNotice(
-        shareMode === 'partial'
-          ? `Shared ${Array.isArray(payload.slots) ? payload.slots.length : 0} selected slot(s) with ${selectedGroup.name}.`
-          : 'Published shared time slots to all group members.'
-      );
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not publish time slots.');
-    }
+    });
   };
 
   const handleImportSharedSlots = async (onlySelected = false) => {
     if (!selectedGroup) return;
-    setError(null);
-    try {
-      const slotIds =
-        onlySelected && selectedImportSlotIds.length > 0 ? selectedImportSlotIds : undefined;
-      const res = await groupsApi.importSlots(selectedGroup.id, selectedDate, slotIds);
-      onWorkspaceUpdated(res.workspace);
-      if (onlySelected) setSelectedImportSlotIds([]);
-      setNotice(
-        `Imported ${res.importedMaster} weekly slot(s) and ${res.importedTasks} task(s) for ${selectedDate} from ${selectedGroup.adminName}.`
-      );
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not import shared time slots.');
-    }
+    await runLocked('importSlots', async () => {
+      setError(null);
+      try {
+        const slotIds =
+          onlySelected && selectedImportSlotIds.length > 0 ? selectedImportSlotIds : undefined;
+        const res = await groupsApi.importSlots(selectedGroup.id, selectedDate, slotIds);
+        onWorkspaceUpdated(res.workspace);
+        if (onlySelected) setSelectedImportSlotIds([]);
+        setNotice(
+          `Imported ${res.importedMaster} weekly slot(s) and ${res.importedTasks} task(s) for ${selectedDate} from ${selectedGroup.adminName}.`
+        );
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Could not import shared time slots.');
+      }
+    });
   };
 
   const handleSendMessage = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedGroup || !chatText.trim()) return;
     const text = chatText.trim();
-    setChatText('');
-    try {
-      await groupsApi.postMessage(selectedGroup.id, text);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Message failed to send.');
-    }
+    await runLocked('sendMessage', async () => {
+      setChatText('');
+      try {
+        await groupsApi.postMessage(selectedGroup.id, text);
+      } catch (err) {
+        setChatText(text);
+        setError(err instanceof Error ? err.message : 'Message failed to send.');
+      }
+    });
   };
 
   const handleCopyInvite = () => {
@@ -1053,29 +1177,33 @@ export const StudyGroupsView: React.FC<StudyGroupsViewProps> = ({
   const handleSaveChallenge = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedGroup || !challengeTitle.trim()) return;
-    setError(null);
-    try {
-      const res = await groupsApi.setWeeklyChallenge(selectedGroup.id, {
-        title: challengeTitle.trim(),
-        target: Math.max(1, Number(challengeTarget) || 10),
-      });
-      setGroups((prev) => prev.map((g) => (g.id === res.group.id ? res.group : g)));
-      setEditingChallenge(false);
-      setNotice('Weekly group challenge updated.');
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to save weekly challenge.');
-    }
+    await runLocked('saveChallenge', async () => {
+      setError(null);
+      try {
+        const res = await groupsApi.setWeeklyChallenge(selectedGroup.id, {
+          title: challengeTitle.trim(),
+          target: Math.max(1, Number(challengeTarget) || 10),
+        });
+        setGroups((prev) => prev.map((g) => (g.id === res.group.id ? res.group : g)));
+        setEditingChallenge(false);
+        setNotice('Weekly group challenge updated.');
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Unable to save weekly challenge.');
+      }
+    });
   };
 
   const handleIncrementChallenge = async () => {
     if (!selectedGroup) return;
-    setError(null);
-    try {
-      const res = await groupsApi.incrementChallenge(selectedGroup.id, 1);
-      setGroups((prev) => prev.map((g) => (g.id === res.group.id ? res.group : g)));
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to log challenge progress.');
-    }
+    await runLocked('incChallenge', async () => {
+      setError(null);
+      try {
+        const res = await groupsApi.incrementChallenge(selectedGroup.id, 1);
+        setGroups((prev) => prev.map((g) => (g.id === res.group.id ? res.group : g)));
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Unable to log challenge progress.');
+      }
+    });
   };
 
   const handleAddResource = async (e: React.FormEvent) => {
@@ -1092,30 +1220,34 @@ export const StudyGroupsView: React.FC<StudyGroupsViewProps> = ({
       setError('Please enter a valid web URL (starting with https:// or http://).');
       return;
     }
-    setError(null);
-    try {
-      const res = await groupsApi.addResource(selectedGroup.id, {
-        title: resTitle.trim(),
-        url: safeUrl,
-        category: resCategory.trim() || 'Notes',
-      });
-      setGroups((prev) => prev.map((g) => (g.id === res.group.id ? res.group : g)));
-      setResTitle('');
-      setResUrl('');
-      setNotice('Pinned shared resource link.');
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to add resource link.');
-    }
+    await runLocked('addResource', async () => {
+      setError(null);
+      try {
+        const res = await groupsApi.addResource(selectedGroup.id, {
+          title: resTitle.trim(),
+          url: safeUrl,
+          category: resCategory.trim() || 'Notes',
+        });
+        setGroups((prev) => prev.map((g) => (g.id === res.group.id ? res.group : g)));
+        setResTitle('');
+        setResUrl('');
+        setNotice('Pinned shared resource link.');
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Unable to add resource link.');
+      }
+    });
   };
 
   const handleDeleteResource = async (resId: string) => {
     if (!selectedGroup) return;
-    try {
-      const res = await groupsApi.deleteResource(selectedGroup.id, resId);
-      setGroups((prev) => prev.map((g) => (g.id === res.group.id ? res.group : g)));
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to delete resource.');
-    }
+    await runLocked(`delResource:${resId}`, async () => {
+      try {
+        const res = await groupsApi.deleteResource(selectedGroup.id, resId);
+        setGroups((prev) => prev.map((g) => (g.id === res.group.id ? res.group : g)));
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Unable to delete resource.');
+      }
+    });
   };
 
   const handleCreatePoll = async (e: React.FormEvent) => {
@@ -1129,28 +1261,33 @@ export const StudyGroupsView: React.FC<StudyGroupsViewProps> = ({
       setError('Provide at least 2 comma-separated poll options.');
       return;
     }
-    setError(null);
-    try {
-      const res = await groupsApi.createPoll(selectedGroup.id, {
-        question: pollQuestion.trim(),
-        options,
-      });
-      setGroups((prev) => prev.map((g) => (g.id === res.group.id ? res.group : g)));
-      setPollQuestion('');
-      setShowNewPoll(false);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to create poll.');
-    }
+    await runLocked('createPoll', async () => {
+      setError(null);
+      try {
+        const res = await groupsApi.createPoll(selectedGroup.id, {
+          question: pollQuestion.trim(),
+          options,
+        });
+        setGroups((prev) => prev.map((g) => (g.id === res.group.id ? res.group : g)));
+        setPollQuestion('');
+        setPollOptionsInput('');
+        setShowNewPoll(false);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Unable to create poll.');
+      }
+    });
   };
 
   const handleVotePoll = async (pollId: string, optionId: string) => {
     if (!selectedGroup) return;
-    try {
-      const res = await groupsApi.votePoll(selectedGroup.id, pollId, optionId);
-      setGroups((prev) => prev.map((g) => (g.id === res.group.id ? res.group : g)));
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to record vote.');
-    }
+    await runLocked(`votePoll:${pollId}`, async () => {
+      try {
+        const res = await groupsApi.votePoll(selectedGroup.id, pollId, optionId);
+        setGroups((prev) => prev.map((g) => (g.id === res.group.id ? res.group : g)));
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Unable to record vote.');
+      }
+    });
   };
 
   const callMins = String(Math.floor(callSeconds / 60)).padStart(2, '0');
@@ -1175,10 +1312,11 @@ export const StudyGroupsView: React.FC<StudyGroupsViewProps> = ({
             />
             <button
               type="submit"
-              className="px-3 py-2 text-xs font-semibold rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 inline-flex items-center gap-1.5 whitespace-nowrap transition-colors"
+              disabled={busyActions.joinGroup}
+              className="px-3 py-2 text-xs font-semibold rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 inline-flex items-center gap-1.5 whitespace-nowrap transition-colors disabled:opacity-50"
             >
               <UserPlus className="w-3.5 h-3.5" />
-              <span>Join</span>
+              <span>{busyActions.joinGroup ? 'Joining…' : 'Join'}</span>
             </button>
           </form>
           <button
@@ -1301,10 +1439,11 @@ export const StudyGroupsView: React.FC<StudyGroupsViewProps> = ({
                 />
                 <button
                   type="submit"
-                  className="btn-accent px-4 py-2 rounded-lg text-sm font-semibold inline-flex items-center gap-2 cursor-pointer"
+                  disabled={busyActions.joinGroup}
+                  className="btn-accent px-4 py-2 rounded-lg text-sm font-semibold inline-flex items-center gap-2 cursor-pointer disabled:opacity-50"
                 >
                   <UserPlus className="w-4 h-4" />
-                  <span>Join with Invite Code</span>
+                  <span>{busyActions.joinGroup ? 'Joining…' : 'Join with Invite Code'}</span>
                 </button>
               </form>
             </div>
@@ -1375,7 +1514,17 @@ export const StudyGroupsView: React.FC<StudyGroupsViewProps> = ({
                     </div>
                   </div>
 
-                  <div className="flex items-center gap-1.5 shrink-0">
+                  <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={handleRefreshGroup}
+                      disabled={refreshingGroup}
+                      title="Refresh group updates & chat"
+                      className="px-2.5 py-1.5 text-xs font-semibold rounded-lg border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 inline-flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-60"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${refreshingGroup ? 'animate-spin' : ''}`} />
+                      <span className="hidden sm:inline">Refresh</span>
+                    </button>
                     <button
                       type="button"
                       onClick={handleCopyInvite}
@@ -1393,6 +1542,68 @@ export const StudyGroupsView: React.FC<StudyGroupsViewProps> = ({
                       <QrCode className="w-3.5 h-3.5" />
                       <span>QR</span>
                     </button>
+                    {selectedGroup.isMember && !isAdmin && (
+                      confirmGroupAction === 'leave' ? (
+                        <div className="inline-flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={handleLeaveGroup}
+                            disabled={groupActionBusy}
+                            className="px-2.5 py-1.5 text-xs font-semibold rounded-lg bg-rose-600 hover:bg-rose-700 text-white cursor-pointer disabled:opacity-60"
+                          >
+                            {groupActionBusy ? 'Leaving…' : 'Confirm Leave'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmGroupAction(null)}
+                            className="px-2 py-1.5 text-xs font-semibold rounded-lg border border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmGroupAction('leave')}
+                          title="Leave this study group"
+                          className="px-2.5 py-1.5 text-xs font-semibold rounded-lg border border-rose-200 dark:border-rose-900/60 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <LogOut className="w-3.5 h-3.5" />
+                          <span className="hidden sm:inline">Leave</span>
+                        </button>
+                      )
+                    )}
+                    {isAdmin && (
+                      confirmGroupAction === 'delete' ? (
+                        <div className="inline-flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={handleDeleteGroup}
+                            disabled={groupActionBusy}
+                            className="px-2.5 py-1.5 text-xs font-semibold rounded-lg bg-rose-600 hover:bg-rose-700 text-white cursor-pointer disabled:opacity-60"
+                          >
+                            {groupActionBusy ? 'Deleting…' : 'Confirm Delete'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmGroupAction(null)}
+                            className="px-2 py-1.5 text-xs font-semibold rounded-lg border border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmGroupAction('delete')}
+                          title="Delete this study group"
+                          className="px-2.5 py-1.5 text-xs font-semibold rounded-lg border border-rose-200 dark:border-rose-900/60 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          <span className="hidden sm:inline">Delete</span>
+                        </button>
+                      )
+                    )}
                   </div>
                 </div>
 
@@ -2094,9 +2305,10 @@ export const StudyGroupsView: React.FC<StudyGroupsViewProps> = ({
                         <button
                           type="button"
                           onClick={handleIncrementChallenge}
-                          className="btn-accent px-2.5 py-1 rounded-lg text-[11px] font-semibold cursor-pointer"
+                          disabled={busyActions.incChallenge}
+                          className="btn-accent px-2.5 py-1 rounded-lg text-[11px] font-semibold cursor-pointer disabled:opacity-50"
                         >
-                          +1 Done
+                          {busyActions.incChallenge ? 'Saving…' : '+1 Done'}
                         </button>
                       )}
                       {isAdmin && (
@@ -2135,9 +2347,10 @@ export const StudyGroupsView: React.FC<StudyGroupsViewProps> = ({
                         />
                         <button
                           type="submit"
-                          className="btn-accent px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer"
+                          disabled={busyActions.saveChallenge}
+                          className="btn-accent px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer disabled:opacity-50"
                         >
-                          Save Goal
+                          {busyActions.saveChallenge ? 'Saving…' : 'Save Goal'}
                         </button>
                       </div>
                     </form>
@@ -2220,9 +2433,10 @@ export const StudyGroupsView: React.FC<StudyGroupsViewProps> = ({
                         />
                         <button
                           type="submit"
-                          className="btn-accent px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer"
+                          disabled={busyActions.addResource}
+                          className="btn-accent px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer disabled:opacity-50"
                         >
-                          Pin
+                          {busyActions.addResource ? 'Pinning…' : 'Pin'}
                         </button>
                       </div>
                     </form>
@@ -2354,21 +2568,23 @@ export const StudyGroupsView: React.FC<StudyGroupsViewProps> = ({
                     {selectedGroup.sharedSlots.length > 0 && selectedImportSlotIds.length > 0 && (
                       <button
                         type="button"
+                        disabled={busyActions.importSlots}
                         onClick={() => handleImportSharedSlots(true)}
-                        className="btn-accent px-3.5 py-2 text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                        className="btn-accent px-3.5 py-2 text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer disabled:opacity-50"
                       >
                         <Download className="w-3.5 h-3.5" />
-                        <span>Import Selected ({selectedImportSlotIds.length})</span>
+                        <span>{busyActions.importSlots ? 'Importing…' : `Import Selected (${selectedImportSlotIds.length})`}</span>
                       </button>
                     )}
                     {selectedGroup.sharedSlots.length > 0 && (
                       <button
                         type="button"
+                        disabled={busyActions.importSlots}
                         onClick={() => handleImportSharedSlots(false)}
-                        className="px-3.5 py-2 text-xs font-semibold rounded-lg border border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-slate-800 inline-flex items-center gap-1.5 whitespace-nowrap transition-colors cursor-pointer"
+                        className="px-3.5 py-2 text-xs font-semibold rounded-lg border border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-slate-800 inline-flex items-center gap-1.5 whitespace-nowrap transition-colors cursor-pointer disabled:opacity-50"
                       >
                         <Download className="w-3.5 h-3.5" />
-                        <span>Import All</span>
+                        <span>{busyActions.importSlots ? 'Importing…' : 'Import All'}</span>
                       </button>
                     )}
                   </div>
@@ -2510,9 +2726,10 @@ export const StudyGroupsView: React.FC<StudyGroupsViewProps> = ({
                       />
                       <button
                         type="submit"
-                        className="btn-accent px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer"
+                        disabled={busyActions.createPoll}
+                        className="btn-accent px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer disabled:opacity-50"
                       >
-                        Post Poll
+                        {busyActions.createPoll ? 'Posting…' : 'Post Poll'}
                       </button>
                     </div>
                   </form>
@@ -2614,10 +2831,11 @@ export const StudyGroupsView: React.FC<StudyGroupsViewProps> = ({
                   />
                   <button
                     type="submit"
-                    className="btn-accent px-4 py-2 text-sm font-semibold rounded-lg inline-flex items-center gap-1.5"
+                    disabled={busyActions.sendMessage || !chatText.trim()}
+                    className="btn-accent px-4 py-2 text-sm font-semibold rounded-lg inline-flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
                   >
                     <Send className="w-3.5 h-3.5" />
-                    <span>Send</span>
+                    <span>{busyActions.sendMessage ? 'Sending…' : 'Send'}</span>
                   </button>
                 </form>
               </div>
@@ -2698,9 +2916,10 @@ export const StudyGroupsView: React.FC<StudyGroupsViewProps> = ({
                 </button>
                 <button
                   type="submit"
-                  className="btn-accent px-4 py-2 text-sm font-semibold rounded-lg"
+                  disabled={busyActions.createGroup}
+                  className="btn-accent px-4 py-2 text-sm font-semibold rounded-lg disabled:opacity-50 cursor-pointer"
                 >
-                  Create Group
+                  {busyActions.createGroup ? 'Creating…' : 'Create Group'}
                 </button>
               </div>
             </form>
@@ -3086,12 +3305,14 @@ export const StudyGroupsView: React.FC<StudyGroupsViewProps> = ({
                   </button>
                   <button
                     type="submit"
-                    disabled={shareMode === 'partial' && selectedShareKeys.length === 0}
+                    disabled={busyActions.shareSlots || (shareMode === 'partial' && selectedShareKeys.length === 0)}
                     className="btn-accent px-4 py-2 text-sm font-semibold rounded-lg disabled:opacity-50 cursor-pointer"
                   >
-                    {shareMode === 'partial'
-                      ? `Publish Selected (${selectedShareKeys.length})`
-                      : 'Publish'}
+                    {busyActions.shareSlots
+                      ? 'Publishing…'
+                      : shareMode === 'partial'
+                        ? `Publish Selected (${selectedShareKeys.length})`
+                        : 'Publish'}
                   </button>
                 </div>
               </form>
