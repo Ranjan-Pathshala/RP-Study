@@ -186,10 +186,12 @@ export const StudyGroupsView: React.FC<StudyGroupsViewProps> = ({
   const localVideoRef = useRef<HTMLVideoElement | null>(null);
   const peersRef = useRef<Map<string, RTCPeerConnection>>(new Map());
   const selectedGroupIdRef = useRef<string | null>(null);
+  const selectedDateRef = useRef<string>(selectedDate);
   const inCallRef = useRef<boolean>(false);
   const onGroupsChangedRef = useRef(onGroupsChanged);
 
   selectedGroupIdRef.current = selectedGroupId;
+  selectedDateRef.current = selectedDate;
   inCallRef.current = inCall;
   onGroupsChangedRef.current = onGroupsChanged;
 
@@ -298,7 +300,7 @@ export const StudyGroupsView: React.FC<StudyGroupsViewProps> = ({
             type: 'call:signal',
             groupId,
             targetUserId: remoteUserId,
-            signalType: 'ice',
+            signalType: 'ice-candidate',
             payload: evt.candidate,
           })
         );
@@ -328,9 +330,9 @@ export const StudyGroupsView: React.FC<StudyGroupsViewProps> = ({
   // WebSocket Connection (Express backend) OR visibility-aware HTTP polling (Google Apps Script backend)
   useEffect(() => {
     const token = getAuthToken();
-    if (!token) return;
 
     if (isAppsScriptBackend()) {
+      if (!token) return;
       let pollingBusy = false;
       let disposed = false;
       const intervalId = window.setInterval(async () => {
@@ -338,7 +340,7 @@ export const StudyGroupsView: React.FC<StudyGroupsViewProps> = ({
         pollingBusy = true;
         const activeId = selectedGroupIdRef.current;
         try {
-          const listRes = await groupsApi.listGroups(selectedDate);
+          const listRes = await groupsApi.listGroups(selectedDateRef.current);
           if (!disposed) setGroups(listRes.groups);
           if (activeId && !disposed) {
             const msgRes = await groupsApi.listMessages(activeId);
@@ -356,28 +358,54 @@ export const StudyGroupsView: React.FC<StudyGroupsViewProps> = ({
       };
     }
 
-    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const ws = new WebSocket(`${proto}//${window.location.host}/ws`);
-    wsRef.current = ws;
+    let disposed = false;
+    let authRejected = false;
+    let reconnectTimer: number | null = null;
+    let reconnectAttempt = 0;
+    let activeWs: WebSocket | null = null;
 
-    ws.onopen = () => {
-      ws.send(JSON.stringify({ type: 'auth', token }));
-    };
+    const connectWs = () => {
+      if (disposed || authRejected) return;
+      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const ws = new WebSocket(`${proto}//${window.location.host}/ws`);
+      activeWs = ws;
+      wsRef.current = ws;
 
-    ws.onerror = () => {
-      // Transient disconnects are handled cleanly without uncaught errors
-    };
+      ws.onopen = () => {
+        reconnectAttempt = 0;
+        const currentToken = getAuthToken();
+        ws.send(JSON.stringify({ type: 'auth', token: currentToken || '' }));
+      };
 
-    ws.onmessage = async (event) => {
-      try {
-        const data = JSON.parse(event.data);
+      ws.onerror = () => {
+        // Transient disconnects are handled cleanly by onclose reconnect
+      };
 
-        if (data.type === 'auth:ok') {
-          if (selectedGroupIdRef.current) {
-            ws.send(JSON.stringify({ type: 'room:join', groupId: selectedGroupIdRef.current }));
-          }
-          return;
+      ws.onclose = () => {
+        if (wsRef.current === ws) {
+          wsRef.current = null;
         }
+        if (disposed || authRejected) return;
+        const delayMs = Math.min(15_000, 1_000 * Math.pow(2, reconnectAttempt));
+        reconnectAttempt += 1;
+        reconnectTimer = window.setTimeout(connectWs, delayMs);
+      };
+
+      ws.onmessage = async (event) => {
+        try {
+          const data = JSON.parse(event.data);
+
+          if (data.type === 'auth:error') {
+            authRejected = true;
+            return;
+          }
+
+          if (data.type === 'auth:ok') {
+            if (selectedGroupIdRef.current) {
+              ws.send(JSON.stringify({ type: 'room:join', groupId: selectedGroupIdRef.current }));
+            }
+            return;
+          }
 
         if (data.type === 'room:presence' && data.groupId === selectedGroupIdRef.current) {
           setOnlineUserIds(data.onlineUserIds || []);
@@ -523,6 +551,34 @@ export const StudyGroupsView: React.FC<StudyGroupsViewProps> = ({
           return;
         }
 
+        if (data.type === 'group:dictation_sync') {
+          setGroups((prev) =>
+            prev.map((g) =>
+              g.id === data.groupId
+                ? {
+                    ...g,
+                    dictationSync: data.dictationSync ?? null,
+                    ...(Array.isArray(data.weeklySkillScores)
+                      ? { weeklySkillScores: data.weeklySkillScores }
+                      : {}),
+                  }
+                : g
+            )
+          );
+          return;
+        }
+
+        if (data.type === 'group:updated' && data.group?.id) {
+          setGroups((prev) =>
+            prev.map((g) =>
+              g.id === data.group.id
+                ? { ...g, ...data.group, isMember: g.isMember }
+                : g
+            )
+          );
+          return;
+        }
+
         if (data.type === 'call:state') {
           setGroups((prev) =>
             prev.map((g) => (g.id === data.groupId ? { ...g, activeCall: data.activeCall } : g))
@@ -577,7 +633,7 @@ export const StudyGroupsView: React.FC<StudyGroupsViewProps> = ({
             if (pc) {
               await pc.setRemoteDescription(new RTCSessionDescription(data.payload));
             }
-          } else if (data.signalType === 'ice') {
+          } else if (data.signalType === 'ice-candidate' || data.signalType === 'ice') {
             const pc = peersRef.current.get(fromId);
             if (pc) {
               await pc.addIceCandidate(new RTCIceCandidate(data.payload)).catch(() => {});
@@ -587,11 +643,20 @@ export const StudyGroupsView: React.FC<StudyGroupsViewProps> = ({
       } catch {
         // Ignore malformed socket frames
       }
+      };
     };
 
+    connectWs();
+
     return () => {
+      disposed = true;
+      if (reconnectTimer !== null) {
+        window.clearTimeout(reconnectTimer);
+      }
       stopLocalCall(false);
-      ws.close();
+      if (activeWs) {
+        activeWs.close();
+      }
       wsRef.current = null;
     };
   }, [createPeerConnection, stopLocalCall]);

@@ -236,7 +236,14 @@ async function apiRequest<T>(path: string, options: RequestInit = {}): Promise<T
       typeof data.status === 'number' && APPS_SCRIPT_ENDPOINT ? data.status : res.status;
 
     if (!res.ok || (APPS_SCRIPT_ENDPOINT && (logicalStatus >= 400 || Boolean(data.error)))) {
-      if (logicalStatus === 401 && memoryToken && unauthorizedHandler) {
+      const isAuthEndpoint =
+        path === '/api/auth/me' ||
+        path === '/api/auth/login' ||
+        path === '/api/auth/signup' ||
+        path === '/api/auth/forgot-password' ||
+        path === '/api/auth/reset-password' ||
+        path.startsWith('/api/routine/share/');
+      if (logicalStatus === 401 && !isAuthEndpoint && unauthorizedHandler) {
         unauthorizedHandler();
       }
       throw new Error(

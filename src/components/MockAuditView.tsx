@@ -796,7 +796,7 @@ export default function MockAuditView({
           <a
             href={TESTBOOK_URL}
             target="_blank"
-            rel="noreferrer"
+            rel="noopener noreferrer"
             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:border-slate-400 transition-colors"
           >
             Testbook <ExternalLink className="w-3.5 h-3.5" />
@@ -805,7 +805,7 @@ export default function MockAuditView({
             <a
               href={RP_SKILL_URL}
               target="_blank"
-              rel="noreferrer"
+              rel="noopener noreferrer"
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:border-slate-400 transition-colors"
             >
               RP Skill <ExternalLink className="w-3.5 h-3.5" />
@@ -2168,7 +2168,7 @@ export default function MockAuditView({
                   <a
                     href={RP_SKILL_URL}
                     target="_blank"
-                    rel="noreferrer"
+                    rel="noopener noreferrer"
                     className="text-[11px] font-semibold accent-text"
                   >
                     Open Portal

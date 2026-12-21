@@ -292,6 +292,10 @@ export default function App() {
     return () => document.removeEventListener('mousedown', onPointerDown);
   }, [toolsOpen]);
 
+  const handleUpdateExtrasRef = useRef<(patch: Partial<StudyHubExtras>) => Promise<void>>(
+    async () => {}
+  );
+
   // Global Keyboard Shortcuts (Ctrl+K, Space, D, S, Z, ?, Escape)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -376,7 +380,7 @@ export default function App() {
                 if (gkRes) setWorkspace(gkRes.workspace);
               }
               if (Object.keys(sync.extrasPatch).length > 0) {
-                await handleUpdateExtras(sync.extrasPatch);
+                await handleUpdateExtrasRef.current(sync.extrasPatch);
               }
               setAlarmToast(
                 sync.matchedLabels.length > 0
@@ -458,7 +462,7 @@ export default function App() {
         if (gkRes) setWorkspace(gkRes.workspace);
       }
       if (Object.keys(sync.extrasPatch).length > 0) {
-        await handleUpdateExtras(sync.extrasPatch);
+        await handleUpdateExtrasRef.current(sync.extrasPatch);
       }
       const autoNote =
         sync.matchedLabels.length > 0
@@ -581,6 +585,10 @@ export default function App() {
           : res.workspace
       );
     } catch (err) {
+      pendingExtrasPatchRef.current = {
+        ...patchToSend,
+        ...pendingExtrasPatchRef.current,
+      };
       showApiError(err, 'Failed to save settings.');
     }
   }, [showApiError]);
@@ -601,6 +609,10 @@ export default function App() {
     },
     [flushPendingExtras]
   );
+
+  useEffect(() => {
+    handleUpdateExtrasRef.current = handleUpdateExtras;
+  }, [handleUpdateExtras]);
 
   // Unified task update with automatic cross-tracker ticking (PYQ Test PDF, 30-Day GK, and Exam Syllabus)
   const handleUpdateTaskWithAutoTick = useCallback(
@@ -660,14 +672,12 @@ export default function App() {
 
   // Server-synced UI preference toggles (instant in-memory update + backend save, zero localStorage)
   const handleToggleDarkMode = useCallback(() => {
-    setDarkMode((prev) => {
-      const next = !prev;
-      if (user) {
-        handleUpdateExtras({ uiTheme: next ? 'dark' : 'light' }).catch(() => {});
-      }
-      return next;
-    });
-  }, [user, handleUpdateExtras]);
+    const next = !darkMode;
+    setDarkMode(next);
+    if (user) {
+      handleUpdateExtras({ uiTheme: next ? 'dark' : 'light' }).catch(() => {});
+    }
+  }, [darkMode, user, handleUpdateExtras]);
 
   const handleChangeAccent = useCallback(
     (next: AccentTheme) => {
@@ -680,14 +690,12 @@ export default function App() {
   );
 
   const handleToggleLang = useCallback(() => {
-    setLang((prev) => {
-      const next = prev === 'en' ? 'hi' : 'en';
-      if (user) {
-        handleUpdateExtras({ uiLang: next }).catch(() => {});
-      }
-      return next;
-    });
-  }, [user, handleUpdateExtras]);
+    const next = lang === 'en' ? 'hi' : 'en';
+    setLang(next);
+    if (user) {
+      handleUpdateExtras({ uiLang: next }).catch(() => {});
+    }
+  }, [lang, user, handleUpdateExtras]);
 
   const handleToggleAlarms = useCallback(async () => {
     const next = !alarmsEnabled;
@@ -706,20 +714,18 @@ export default function App() {
   }, [alarmsEnabled, user, handleUpdateExtras]);
 
   const handleToggleEyeBreak = useCallback(() => {
-    setEyeBreakEnabled((prev) => {
-      const next = !prev;
-      if (user) {
-        handleUpdateExtras({ uiEyeBreak: next }).catch(() => {});
-      }
-      if (next) {
-        audioStudio.playChime();
-        setEyeBreakToast(true);
-      } else {
-        setEyeBreakToast(false);
-      }
-      return next;
-    });
-  }, [user, handleUpdateExtras]);
+    const next = !eyeBreakEnabled;
+    setEyeBreakEnabled(next);
+    if (user) {
+      handleUpdateExtras({ uiEyeBreak: next }).catch(() => {});
+    }
+    if (next) {
+      audioStudio.playChime();
+      setEyeBreakToast(true);
+    } else {
+      setEyeBreakToast(false);
+    }
+  }, [eyeBreakEnabled, user, handleUpdateExtras]);
 
   useEffect(() => {
     setUnauthorizedHandler(() => {

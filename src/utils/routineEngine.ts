@@ -1,4 +1,4 @@
-import {
+import type {
   AnalyticsSummary,
   DailyReflection,
   DailyTask,
@@ -9,8 +9,8 @@ import {
   MasterRoutineSlot,
   PdfRoutinePreset,
   PriorityQuadrant,
-} from '../types/study';
-import { GK_30_DAY_CHECKLIST, PDF_ROUTINE_PRESETS } from '../data/pdfRoutines';
+} from '../types/study.ts';
+import { GK_30_DAY_CHECKLIST, PDF_ROUTINE_PRESETS } from '../data/pdfRoutines.ts';
 
 export const DAYS_OF_WEEK: DayOfWeek[] = [
   'Monday',

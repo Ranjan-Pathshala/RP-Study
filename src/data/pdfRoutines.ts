@@ -1,4 +1,4 @@
-import { GkChecklistDay, PdfRoutinePreset } from '../types/study';
+import type { GkChecklistDay, PdfRoutinePreset } from '../types/study.ts';
 
 export const PDF_ROUTINE_PRESETS: PdfRoutinePreset[] = [
   {

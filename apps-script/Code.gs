@@ -30,11 +30,35 @@ var DAYS_OF_WEEK = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Fri
 var WEEKDAYS = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday'];
 var BUILTIN_PRESETS = getBuiltInPresets_();
 
+var SHEETS_SCHEMA_VERSION_ = '2026-12-21-all-22-v1';
+var INTERNAL_HEADERS_ = ['id', 'updatedAt', 'c0', 'c1', 'c2', 'c3'];
+var INTERNAL_TABS_ = [
+  SHEET_USERS,
+  SHEET_WORKSPACES,
+  SHEET_GROUPS,
+  SHEET_MESSAGES,
+  SHEET_SHARES,
+  SHEET_RESETS,
+  SHEET_RATES,
+];
+
 function doGet() {
+  var sheetInfo = null;
+  try {
+    var s = ensureAllSheets_(true);
+    sheetInfo = {
+      readableCount: s.readableCount,
+      internalCount: s.internalCount,
+      createdCount: s.created.length,
+    };
+  } catch (err) {
+    sheetInfo = { ready: false };
+  }
   return jsonResponse_({
     ok: true,
     service: 'ranjan-pathshala-apps-script',
     time: new Date().toISOString(),
+    sheets: sheetInfo,
   });
 }
 
@@ -52,6 +76,11 @@ function doPost(e) {
     var query = parseQuery_(qIdx >= 0 ? routeRaw.slice(qIdx + 1) : '');
 
     if (route === '/api/health' && method === 'GET') {
+      try {
+        ensureAllSheets_(true);
+      } catch (initErr) {
+        // non-fatal
+      }
       return jsonResponse_({ ok: true, status: 200, time: new Date().toISOString() });
     }
 
@@ -67,11 +96,13 @@ function doPost(e) {
         });
       }
       try {
+        try { ensureAllSheetsOnce_(); } catch (initErr) { /* non-fatal */ }
         return jsonResponse_(dispatchRoute_(route, method, query, token, body));
       } finally {
         lock.releaseLock();
       }
     }
+    try { ensureAllSheetsOnce_(); } catch (initErr) { /* non-fatal */ }
     return jsonResponse_(dispatchRoute_(route, method, query, token, body));
   } catch (err) {
     return jsonResponse_({
@@ -112,6 +143,15 @@ function ensureSheet_(name, headers) {
   var sheet = ss.getSheetByName(name);
   if (!sheet) {
     sheet = ss.insertSheet(name);
+    sheet.appendRow(headers);
+    if (INTERNAL_TABS_.indexOf(name) >= 0) {
+      try {
+        sheet.hideSheet();
+      } catch (e) {
+        // ignore if sole visible sheet
+      }
+    }
+  } else if (sheet.getLastRow() === 0 && Array.isArray(headers) && headers.length > 0) {
     sheet.appendRow(headers);
   }
   return sheet;
@@ -502,12 +542,93 @@ function syncReadableWorkspace_(userId, ws) {
 }
 
 /**
- * Run this once from the Apps Script editor (Run -> syncAllReadableSheets)
- * to convert all existing data into clean, human-readable Google Sheet tabs
- * and hide internal technical sync tabs.
+ * Ensures all 15 human-readable visible tabs (with styled headers) and all
+ * 7 hidden internal backend sync tabs exist in the active spreadsheet.
+ * Safe to call repeatedly; never overwrites existing data.
+ */
+function ensureAllSheets_(hideInternal) {
+  var ss = getSpreadsheet_();
+  var existingList = ss.getSheets();
+  var byName = {};
+  for (var e = 0; e < existingList.length; e++) {
+    byName[existingList[e].getName()] = existingList[e];
+  }
+
+  var created = [];
+  var readableNames = Object.keys(READABLE_HEADERS_);
+  // Create visible readable tabs first so hiding internal tabs never hits the "last visible sheet" error.
+  for (var r = 0; r < readableNames.length; r++) {
+    var tabName = readableNames[r];
+    var headers = READABLE_HEADERS_[tabName];
+    var rSheet = byName[tabName];
+    if (!rSheet) {
+      rSheet = ss.insertSheet(tabName);
+      byName[tabName] = rSheet;
+      created.push(tabName);
+    }
+    if (rSheet.getLastRow() === 0) {
+      rSheet.getRange(1, 1, 1, headers.length).setValues([headers]);
+      rSheet.getRange(1, 1, 1, headers.length)
+        .setFontWeight('bold')
+        .setBackground('#312e81')
+        .setFontColor('#ffffff');
+      rSheet.setFrozenRows(1);
+    }
+  }
+
+  for (var t = 0; t < INTERNAL_TABS_.length; t++) {
+    var iName = INTERNAL_TABS_[t];
+    var iSheet = byName[iName];
+    if (!iSheet) {
+      iSheet = ss.insertSheet(iName);
+      byName[iName] = iSheet;
+      created.push(iName);
+    }
+    if (iSheet.getLastRow() === 0) {
+      iSheet.appendRow(INTERNAL_HEADERS_);
+    }
+    if (hideInternal !== false) {
+      try {
+        iSheet.hideSheet();
+      } catch (hideErr) {
+        // ignore if sole visible sheet
+      }
+    }
+  }
+
+  try {
+    PropertiesService.getScriptProperties().setProperty(
+      'SHEETS_INIT_KEY',
+      ss.getId() + ':' + SHEETS_SCHEMA_VERSION_
+    );
+  } catch (propErr) {
+    // non-fatal
+  }
+
+  return {
+    spreadsheetId: ss.getId(),
+    readableCount: readableNames.length,
+    internalCount: INTERNAL_TABS_.length,
+    created: created,
+  };
+}
+
+function ensureAllSheetsOnce_() {
+  var ss = getSpreadsheet_();
+  var expectedKey = ss.getId() + ':' + SHEETS_SCHEMA_VERSION_;
+  var props = PropertiesService.getScriptProperties();
+  if (props.getProperty('SHEETS_INIT_KEY') === expectedKey) {
+    return;
+  }
+  ensureAllSheets_(true);
+}
+
+/**
+ * Optional one-click helper to create all 22 sheet tabs and backfill any
+ * existing records into the clean human-readable tabs.
  */
 function syncAllReadableSheets() {
-  var ss = getSpreadsheet_();
+  var initInfo = ensureAllSheets_(true);
   var users = readAllJsonRows_(SHEET_USERS);
   for (var i = 0; i < users.length; i++) {
     syncReadableUserRow_(users[i].data);
@@ -526,19 +647,7 @@ function syncAllReadableSheets() {
       syncReadableMessages_(messages[m].id, messages[m].data);
     }
   }
-  // Hide raw JSON backend tabs so only readable tabs remain visible
-  var internalTabs = [SHEET_USERS, SHEET_WORKSPACES, SHEET_GROUPS, SHEET_MESSAGES, SHEET_SHARES, SHEET_RESETS, SHEET_RATES];
-  for (var t = 0; t < internalTabs.length; t++) {
-    var sh = ss.getSheetByName(internalTabs[t]);
-    if (sh) {
-      try {
-        sh.hideSheet();
-      } catch (e) {
-        // ignore if last visible sheet
-      }
-    }
-  }
-  return 'Synced ' + users.length + ' user(s), ' + workspaces.length + ' workspace(s), and ' + groups.length + ' group(s) into readable tabs.';
+  return 'Created ' + initInfo.created.length + ' tab(s) (total ' + (initInfo.readableCount + initInfo.internalCount) + '). Synced ' + users.length + ' user(s), ' + workspaces.length + ' workspace(s), and ' + groups.length + ' group(s) into readable tabs.';
 }
 
 // ---------------------------------------------------------------------------
@@ -2700,21 +2809,27 @@ function handleGroupRoutes_(route, method, query, user, body) {
     var pe = (g.peerEssays || []).find(function (x) { return x.id === revM[1]; });
     if (!pe) return { status: 404, error: 'Essay not found.' };
     if (!Array.isArray(pe.reviews)) pe.reviews = [];
-    var totalScore = Number(body.structure || 0) + Number(body.legal || 0) +
-      Number(body.grammar || 0) + Number(body.wordLimit || 0) + Number(body.conclusion || 0);
-    pe.reviews.push({
+    var clamp20 = function (v) { return Math.max(0, Math.min(20, Number(v) || 0)); };
+    var rStruct = clamp20(body.structure);
+    var rLegal = clamp20(body.legal);
+    var rGram = clamp20(body.grammar);
+    var rWord = clamp20(body.wordLimit);
+    var rConc = clamp20(body.conclusion);
+    var totalScore = rStruct + rLegal + rGram + rWord + rConc;
+    pe.reviews = pe.reviews.filter(function (r) { return r.reviewerId !== user.id; });
+    pe.reviews.unshift({
       reviewerId: user.id,
       reviewerName: user.name,
-      structure: Number(body.structure || 0),
-      legal: Number(body.legal || 0),
-      grammar: Number(body.grammar || 0),
-      wordLimit: Number(body.wordLimit || 0),
-      conclusion: Number(body.conclusion || 0),
+      structure: rStruct,
+      legal: rLegal,
+      grammar: rGram,
+      wordLimit: rWord,
+      conclusion: rConc,
       total: totalScore,
       comment: String(body.comment || '').trim().slice(0, 500),
       reviewedAt: new Date().toISOString(),
     });
-    if (pe.reviews.length > 30) pe.reviews = pe.reviews.slice(-30);
+    if (pe.reviews.length > 30) pe.reviews = pe.reviews.slice(0, 30);
     upsertJsonRecord_(SHEET_GROUPS, gid, g);
     return { status: 200, group: enrichGroup_(g, user.id) };
   }
@@ -2815,6 +2930,13 @@ function handleGroupRoutes_(route, method, query, user, body) {
       return { status: 400, error: 'Admins should delete the group instead of leaving.' };
     }
     g.members = (g.members || []).filter(function (mem) { return mem.userId !== user.id; });
+    if (Array.isArray(g.studyStatuses)) {
+      g.studyStatuses = g.studyStatuses.filter(function (s) { return s.userId !== user.id; });
+    }
+    if (g.silentSprint && Array.isArray(g.silentSprint.participants)) {
+      g.silentSprint.participants = g.silentSprint.participants.filter(function (p) { return p.userId !== user.id; });
+      if (g.silentSprint.participants.length === 0) g.silentSprint = null;
+    }
     upsertJsonRecord_(SHEET_GROUPS, gid, g);
     return { status: 200, ok: true };
   }

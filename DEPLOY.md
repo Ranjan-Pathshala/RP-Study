@@ -14,7 +14,7 @@ This project supports **free serverless deployment** using **GitHub Pages** for 
    - **Execute as**: `Me`
    - **Who has access**: `Anyone`
 6. Click **Deploy**, authorize permissions when prompted, and copy the **Web app URL** (`https://script.google.com/macros/s/.../exec`).
-7. *(Readable Sheets Tabs)* In the Apps Script editor dropdown, run **`syncAllReadableSheets`** once to populate human-readable tabs (`Accounts`, `Daily Tasks`, `Master Routine`, `Mock CBT Logs`, `Skill Practice Logs`, `PYQ Checklist`, `30-Day GK`, `Exams`, `Goals`, `Reflections`, `Flashcards`, `Settings`, `Study Groups`, `Group Chat`) alongside the hidden backend storage tabs.
+7. *(Auto-Created Sheets Tabs)* All 15 human-readable tabs (`Accounts`, `Daily Tasks`, `Master Routine`, `Mock CBT Logs`, `Skill Practice Logs`, `PYQ Checklist`, `30-Day GK`, `Exams`, `Goals`, `Reflections`, `Flashcards`, `Settings`, `Steno Attendance`, `Study Groups`, `Group Chat`) and 7 hidden backend tabs (`Users`, `Workspaces`, `Groups`, `GroupMessages`, `SharedRoutines`, `ResetCodes`, `RateLimits`) are **auto-created automatically** on the first Web App visit/request—no manual run needed. You can optionally run **`syncAllReadableSheets`** anytime to backfill older rows.
 8. *(Optional Security Tip)* In Apps Script **Project Settings -> Script Properties**, the backend automatically creates a random private `SESSION_SECRET` on first run; you can rotate it anytime there without touching code.
 
 > **Important**: Whenever you edit `Code.gs` later, deploy a **New version** (`Deploy -> Manage deployments -> Edit -> New version`) so the live URL updates.

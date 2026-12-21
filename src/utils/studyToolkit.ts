@@ -1,4 +1,4 @@
-import {
+import type {
   DailyReflection,
   DailyTask,
   ExamFormEntry,
@@ -11,12 +11,12 @@ import {
   StudyHubExtras,
   SyllabusCustomTopic,
   TestbookMockEntry,
-} from '../types/study';
+} from '../types/study.ts';
 import {
   addDaysISO,
   formatTime12h,
   timeToMinutes,
-} from './routineEngine';
+} from './routineEngine.ts';
 
 export const RP_SKILL_URL = 'https://ranjan-pathshala.github.io/Skill/';
 export const TESTBOOK_URL = 'https://testbook.com/';

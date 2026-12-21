@@ -3,9 +3,10 @@ import crypto from 'crypto';
 import fs from 'fs';
 import http from 'http';
 import path from 'path';
-import express, { NextFunction, Request, Response } from 'express';
+import express from 'express';
+import type { NextFunction, Request, Response } from 'express';
 import { WebSocket, WebSocketServer } from 'ws';
-import {
+import type {
   DailyReflection,
   DailyTask,
   ExamItem,
@@ -24,8 +25,8 @@ import {
   StudyGroup,
   StudyHubExtras,
   UserProfile,
-} from './src/types/study';
-import { PDF_ROUTINE_PRESETS } from './src/data/pdfRoutines';
+} from './src/types/study.ts';
+import { PDF_ROUTINE_PRESETS } from './src/data/pdfRoutines.ts';
 import {
   buildGoalRangeTasks,
   buildMultiSubjectGoalPlans,
@@ -34,7 +35,6 @@ import {
   cleanTimeDisplay,
   compressToEmergencyDay,
   computeAnalytics,
-  DayAdjustMode,
   detachGoalPlanFromTasks,
   expandPdfCaseToWeeklyRoutine,
   findNextFreeSlotOnDate,
@@ -49,9 +49,9 @@ import {
   resolveCanonicalCaseId,
   shiftDayRoutine,
   shiftSingleTask,
-  SingleAdjustMode,
   addDaysISO,
-} from './src/utils/routineEngine';
+} from './src/utils/routineEngine.ts';
+import type { DayAdjustMode, SingleAdjustMode } from './src/utils/routineEngine.ts';
 import {
   computeSm2NextReview,
   countWords,
@@ -59,7 +59,7 @@ import {
   getMockExamTemplate,
   isStenoTargetExam,
   slotSignature,
-} from './src/utils/studyToolkit';
+} from './src/utils/studyToolkit.ts';
 
 interface StoredUser extends UserProfile {
   passwordSalt: string;
@@ -3164,7 +3164,66 @@ app.post('/api/groups/:id/leave', requireAuth, (req: AuthedRequest, res: Respons
     return;
   }
   group.members = group.members.filter((m) => m.userId !== req.user!.id);
+  let statusChanged = false;
+  if (Array.isArray(group.studyStatuses)) {
+    const prevLen = group.studyStatuses.length;
+    group.studyStatuses = group.studyStatuses.filter((s) => s.userId !== req.user!.id);
+    statusChanged = group.studyStatuses.length !== prevLen;
+  }
+  let sprintChanged = false;
+  if (group.silentSprint && Array.isArray(group.silentSprint.participants)) {
+    const prevLen = group.silentSprint.participants.length;
+    group.silentSprint.participants = group.silentSprint.participants.filter(
+      (p) => p.userId !== req.user!.id
+    );
+    sprintChanged = group.silentSprint.participants.length !== prevLen;
+    if (group.silentSprint.participants.length === 0) {
+      group.silentSprint = null;
+      sprintChanged = true;
+    }
+  }
+  const call = activeCalls.get(group.id);
+  if (call && call.participants.has(req.user!.id)) {
+    call.participants.delete(req.user!.id);
+    call.raisedHands.delete(req.user!.id);
+    if (call.participants.size === 0) {
+      activeCalls.delete(group.id);
+    }
+    broadcastToGroup(group.id, {
+      type: 'call:peer_left',
+      groupId: group.id,
+      userId: req.user!.id,
+    });
+    broadcastToGroup(group.id, {
+      type: 'call:state',
+      groupId: group.id,
+      activeCall: getGroupCallSummary(group.id),
+    });
+    broadcastToGroup(group.id, {
+      type: 'call:hands_state',
+      groupId: group.id,
+      raisedHands: getGroupRaisedHands(group.id),
+    });
+  }
   saveDatabase(db);
+  if (statusChanged) {
+    broadcastToGroup(group.id, {
+      type: 'group:study_status_updated',
+      groupId: group.id,
+      studyStatuses: group.studyStatuses || [],
+    });
+  }
+  if (sprintChanged) {
+    broadcastToGroup(group.id, {
+      type: 'group:sprint_updated',
+      groupId: group.id,
+      silentSprint: group.silentSprint || null,
+    });
+  }
+  broadcastToGroup(group.id, {
+    type: 'group:updated',
+    group: formatGroupForUser(group, group.adminId),
+  });
   res.json({ ok: true });
 });
 
@@ -3375,8 +3434,11 @@ async function startServer() {
       wsClients.delete(meta);
 
       if (prevGroupId) {
+        const hasAnotherSocketInGroup = Array.from(wsClients).some(
+          (c) => c.userId === prevUserId && c.groupId === prevGroupId
+        );
         const call = activeCalls.get(prevGroupId);
-        if (call && call.participants.has(prevUserId)) {
+        if (!hasAnotherSocketInGroup && call && call.participants.has(prevUserId)) {
           const leftParticipant = call.participants.get(prevUserId)!;
           call.participants.delete(prevUserId);
           call.raisedHands.delete(prevUserId);
@@ -3393,6 +3455,11 @@ async function startServer() {
             type: 'call:state',
             groupId: prevGroupId,
             activeCall: getGroupCallSummary(prevGroupId),
+          });
+          broadcastToGroup(prevGroupId, {
+            type: 'call:hands_state',
+            groupId: prevGroupId,
+            raisedHands: getGroupRaisedHands(prevGroupId),
           });
         }
         broadcastToGroup(prevGroupId, {
@@ -3609,7 +3676,8 @@ async function startServer() {
           const groupId = String(msg.groupId || meta.groupId || '');
           const group = db.groups.find((g) => g.id === groupId);
           if (!group || !group.members.some((m) => m.userId === meta!.userId)) return;
-          const signalType = String(msg.signalType || '');
+          const rawSignalType = String(msg.signalType || '');
+          const signalType = rawSignalType === 'ice' ? 'ice-candidate' : rawSignalType;
           if (!['offer', 'answer', 'ice-candidate'].includes(signalType)) return;
           const targetUserId = String(msg.targetUserId || '');
           if (!group.members.some((m) => m.userId === targetUserId)) return;
@@ -3678,16 +3746,25 @@ async function startServer() {
       server: {
         middlewareMode: true,
         hmr: hmrEnabled ? { server, path: '/__vite_ws' } : false,
-        ws: { server, path: '/__vite_ws' },
         watch: hmrEnabled ? {} : null,
       },
       appType: 'spa',
     });
+    app.use('/api', (_req, res) => {
+      res.status(404).json({ error: 'API endpoint not found.' });
+    });
     app.use(vite.middlewares);
   } else {
     const distPath = path.resolve(process.cwd(), 'dist');
+    app.use('/api', (_req, res) => {
+      res.status(404).json({ error: 'API endpoint not found.' });
+    });
     app.use(express.static(distPath));
-    app.get('*', (_req, res) => {
+    app.get('*', (req, res) => {
+      if (path.extname(req.path)) {
+        res.status(404).end();
+        return;
+      }
       res.sendFile(path.join(distPath, 'index.html'));
     });
   }

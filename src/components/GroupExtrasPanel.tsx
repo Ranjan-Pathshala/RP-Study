@@ -728,7 +728,7 @@ export default function GroupExtrasPanel({
             <a
               href={RP_SKILL_URL}
               target="_blank"
-              rel="noreferrer"
+              rel="noopener noreferrer"
               className="text-[11px] font-semibold accent-text inline-flex items-center gap-1 hover:underline"
             >
               <span>Open RP Skill</span>
