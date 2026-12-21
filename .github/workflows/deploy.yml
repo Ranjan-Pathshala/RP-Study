@@ -35,8 +35,19 @@ jobs:
           fi
       - name: Build Vite production bundle
         env:
-          VITE_APPS_SCRIPT_URL: ${{ vars.VITE_APPS_SCRIPT_URL || '' }}
+          VITE_APPS_SCRIPT_URL: ${{ vars.VITE_APPS_SCRIPT_URL || secrets.VITE_APPS_SCRIPT_URL || '' }}
         run: |
+          if [ -z "$VITE_APPS_SCRIPT_URL" ]; then
+            echo "::error::VITE_APPS_SCRIPT_URL is missing. Add it under GitHub Settings -> Secrets and variables -> Actions -> Variables (or Secrets), then re-run Deploy."
+            exit 1
+          fi
+          case "$VITE_APPS_SCRIPT_URL" in
+            https://script.google.com/*/exec*) ;;
+            *)
+              echo "::error::VITE_APPS_SCRIPT_URL must be an https://script.google.com/.../exec Web App URL."
+              exit 1
+              ;;
+          esac
           npm run build
           touch ./dist/.nojekyll
       - name: Upload Pages artifact
