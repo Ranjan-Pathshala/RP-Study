@@ -197,10 +197,10 @@ export default function GroupExtrasPanel({
     }
     return Array.from(map.values()).map((rows) => {
       const sorted = [...rows].sort((a, b) => b.total - a.total);
-      const maxEng = Math.max(...sorted.map((r) => r.eng));
-      const maxReas = Math.max(...sorted.map((r) => r.reas));
-      const maxGk = Math.max(...sorted.map((r) => r.gk));
-      const maxTotal = Math.max(...sorted.map((r) => r.total));
+      const maxEng = sorted.length > 0 ? Math.max(...sorted.map((r) => r.eng)) : 0;
+      const maxReas = sorted.length > 0 ? Math.max(...sorted.map((r) => r.reas)) : 0;
+      const maxGk = sorted.length > 0 ? Math.max(...sorted.map((r) => r.gk)) : 0;
+      const maxTotal = sorted.length > 0 ? Math.max(...sorted.map((r) => r.total)) : 0;
       return {
         shiftLabel: sorted[0].shiftLabel,
         rows: sorted,

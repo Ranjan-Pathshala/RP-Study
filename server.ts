@@ -1077,7 +1077,8 @@ app.post('/api/tasks/adjust-day', requireAuth, (req: AuthedRequest, res: Respons
   const ws = getUserWorkspace(req.user!.id);
   const sourceDate = String(req.body?.sourceDate || todayISO()).trim();
   const mode = String(req.body?.mode || 'move-pending-next-day') as DayAdjustMode;
-  const offsetMins = req.body?.offsetMins !== undefined ? Number(req.body.offsetMins) : 60;
+  const rawOffset = req.body?.offsetMins !== undefined ? Number(req.body.offsetMins) : 60;
+  const offsetMins = Number.isFinite(rawOffset) ? rawOffset : 60;
   const autoFreezeDate = Boolean(req.body?.autoFreezeDate);
 
   if (!/^\d{4}-\d{2}-\d{2}$/.test(sourceDate)) {
@@ -1797,9 +1798,13 @@ app.put('/api/reflections', requireAuth, (req: AuthedRequest, res: Response) => 
   }
   const score = String(req.body?.score ?? '').trim().slice(0, 10);
   const journal = String(req.body?.journal ?? '').trim().slice(0, 2000);
-  const sleepHours =
-    req.body?.sleepHours !== undefined && req.body?.sleepHours !== ''
+  const rawSleep =
+    req.body?.sleepHours !== undefined && req.body?.sleepHours !== '' && req.body?.sleepHours !== null
       ? Number(req.body.sleepHours)
+      : undefined;
+  const sleepHours =
+    rawSleep !== undefined && Number.isFinite(rawSleep)
+      ? Math.max(0, Math.min(24, rawSleep))
       : undefined;
   const rawEnergy = req.body?.energy;
   const energy = (['Low', 'Med', 'High'].includes(String(rawEnergy))
@@ -1809,7 +1814,7 @@ app.put('/api/reflections', requireAuth, (req: AuthedRequest, res: Response) => 
   if (existing) {
     existing.score = score;
     existing.journal = journal;
-    if (sleepHours !== undefined && !Number.isNaN(sleepHours)) existing.sleepHours = sleepHours;
+    if (sleepHours !== undefined) existing.sleepHours = sleepHours;
     if (energy) existing.energy = energy;
   } else {
     ws.reflections.push({ date, score, journal, sleepHours, energy });
@@ -2075,7 +2080,10 @@ app.put('/api/exams/:id', requireAuth, (req: AuthedRequest, res: Response) => {
     return;
   }
   const oldTitle = exam.title;
-  if (req.body?.title) exam.title = String(req.body.title).trim().slice(0, 120);
+  if (req.body?.title !== undefined) {
+    const trimmedTitle = String(req.body.title).trim().slice(0, 120);
+    if (trimmedTitle) exam.title = trimmedTitle;
+  }
   if (req.body?.date) {
     const nextDate = String(req.body.date).trim();
     if (!/^\d{4}-\d{2}-\d{2}$/.test(nextDate)) {

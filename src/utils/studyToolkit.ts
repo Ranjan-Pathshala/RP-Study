@@ -15,6 +15,7 @@ import type {
 import {
   addDaysISO,
   formatTime12h,
+  getLocalDateISO,
   timeToMinutes,
 } from './routineEngine.ts';
 
@@ -1143,12 +1144,13 @@ export function computePreExamTaper(
   daysLeft: number | null;
   protocol: string[];
 } {
-  const todayMs = new Date(`${todayDate}T00:00:00`).getTime();
+  const todayMs = new Date(`${todayDate}T12:00:00`).getTime();
   let nearest: { title: string; days: number } | null = null;
   for (const ex of exams) {
     if (!ex.date) continue;
-    const ms = new Date(`${ex.date}T00:00:00`).getTime();
-    const diffDays = Math.ceil((ms - todayMs) / 86400000);
+    const ms = new Date(`${ex.date}T12:00:00`).getTime();
+    if (Number.isNaN(ms)) continue;
+    const diffDays = Math.round((ms - todayMs) / 86400000);
     if (diffDays >= 0 && diffDays <= 7) {
       if (!nearest || diffDays < nearest.days) {
         nearest = { title: ex.title, days: diffDays };
@@ -1415,8 +1417,10 @@ export function computeWeeklySummary(
   }
 
   let strongestSubject: { name: string; hours: number } | null = null;
+  let bestSubjMins = -1;
   for (const [name, mins] of subjMins.entries()) {
-    if (!strongestSubject || mins > strongestSubject.hours * 60) {
+    if (mins > bestSubjMins) {
+      bestSubjMins = mins;
       strongestSubject = { name, hours: Number((mins / 60).toFixed(1)) };
     }
   }
@@ -1474,14 +1478,14 @@ export function computeExamDayMode(
   exams: ExamItem[],
   todayDate: string
 ): ExamDayModeState {
-  const todayMs = new Date(`${todayDate}T00:00:00`).getTime();
+  const todayMs = new Date(`${todayDate}T12:00:00`).getTime();
   let nearest: { id: string; title: string; date: string; daysLeft: number } | null = null;
 
   for (const ex of exams) {
     if (!ex.date) continue;
-    const ms = new Date(`${ex.date}T00:00:00`).getTime();
+    const ms = new Date(`${ex.date}T12:00:00`).getTime();
     if (Number.isNaN(ms)) continue;
-    const diffDays = Math.ceil((ms - todayMs) / 86400000);
+    const diffDays = Math.round((ms - todayMs) / 86400000);
     if (diffDays >= 0 && diffDays <= 3) {
       if (!nearest || diffDays < nearest.daysLeft) {
         nearest = { id: ex.id, title: ex.title, date: ex.date, daysLeft: diffDays };
@@ -1745,7 +1749,7 @@ export function computeMonthlyConsistencyCard(
   monthKey: string,
   currentStreak: number
 ): MonthlyConsistencyCardData {
-  const safeMonth = /^\d{4}-\d{2}$/.test(monthKey) ? monthKey : new Date().toISOString().slice(0, 7);
+  const safeMonth = /^\d{4}-\d{2}$/.test(monthKey) ? monthKey : getLocalDateISO().slice(0, 7);
   const monthTasks = (Array.isArray(tasks) ? tasks : []).filter(
     (t) => t && typeof t.date === 'string' && t.date.startsWith(safeMonth)
   );

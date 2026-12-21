@@ -781,6 +781,65 @@ function sanitizeUrl_(raw) {
   return '';
 }
 
+function sanitizeExtrasPatch_(rawPatch) {
+  if (!rawPatch || typeof rawPatch !== 'object' || Array.isArray(rawPatch)) return {};
+  var allowed = [
+    'frozenDates', 'customDriveUrl', 'mockLogs', 'rpSkillLogs', 'reasoningSinks',
+    'wrongSnippets', 'drillCounters', 'essays', 'editorials', 'translations',
+    'formattingAudits', 'judgments', 'examForms', 'importedSlotSignatures',
+    'lastBackupAt', 'cbtStrategy', 'cutoffConfig', 'examBagChecklists',
+    'pitmanDrills', 'essayQuotes', 'essayRubrics', 'partnerByGroup',
+    'savedCaseRoutines', 'chronotype', 'holidayDates', 'passageTracker',
+    'legalPhrasebook', 'grammarErrorTally', 'guessTracker', 'pyqMastered',
+    'taperModeOverride', 'taperBedtime', 'mockTemplateId', 'syllabusProgress',
+    'syllabusCustomTopics', 'pomodoroAutoComplete', 'showStenoTools',
+    'sharedRoutineCode', 'goalPlans', 'customCases',
+    'uiTheme', 'uiAccent', 'uiLang', 'uiAlarms', 'uiEyeBreak',
+    'pyqProgress', 'pyqPystProgress', 'pyqPystAccuracy', 'pyqPyctProgress',
+    'pyqMatrixProgress', 'pyqWeeklyLogs', 'customPyqShifts', 'autoCarryOverdue',
+    'stenoAttendance', 'preferredExamShift', 'examShiftStart', 'examShiftEnd',
+    'dailyStartTimes', 'weeklySubjectTargets'
+  ];
+  var validAccents = ['indigo', 'emerald', 'cobalt', 'amber', 'rose', 'violet'];
+  var out = {};
+  for (var i = 0; i < allowed.length; i++) {
+    var k = allowed[i];
+    if (rawPatch[k] === undefined) continue;
+    var val = rawPatch[k];
+    if (k === 'customDriveUrl') {
+      out[k] = sanitizeUrl_(val);
+    } else if (k === 'uiTheme') {
+      out[k] = val === 'dark' ? 'dark' : 'light';
+    } else if (k === 'uiAccent') {
+      out[k] = validAccents.indexOf(String(val)) >= 0 ? String(val) : 'indigo';
+    } else if (k === 'uiLang') {
+      out[k] = val === 'hi' ? 'hi' : 'en';
+    } else if (k === 'uiAlarms' || k === 'uiEyeBreak' || k === 'autoCarryOverdue') {
+      out[k] = Boolean(val);
+    } else if (k === 'pyqWeeklyLogs' || k === 'customPyqShifts' || k === 'stenoAttendance') {
+      out[k] = Array.isArray(val) ? val : [];
+    } else if (k === 'preferredExamShift') {
+      out[k] = (val === 'afternoon' || val === 'evening' || val === 'custom') ? val : 'morning';
+    } else if (k === 'examShiftStart' || k === 'examShiftEnd') {
+      var tStr = String(val || '').trim();
+      out[k] = /^\d{2}:\d{2}$/.test(tStr) ? tStr : (k === 'examShiftStart' ? '09:00' : '11:00');
+    } else if (k === 'mockLogs' && Array.isArray(val)) {
+      out[k] = val.slice(0, 500).map(function (m) {
+        if (!m || typeof m !== 'object') return m;
+        return Object.assign({}, m, { testUrl: m.testUrl ? sanitizeUrl_(m.testUrl) : '' });
+      });
+    } else if (k === 'examForms' && Array.isArray(val)) {
+      out[k] = val.slice(0, 100).map(function (f) {
+        if (!f || typeof f !== 'object') return f;
+        return Object.assign({}, f, { portalUrl: f.portalUrl ? sanitizeUrl_(f.portalUrl) : '' });
+      });
+    } else {
+      out[k] = val;
+    }
+  }
+  return out;
+}
+
 function parseQuery_(qs) {
   var out = {};
   if (!qs) return out;
@@ -1073,10 +1132,15 @@ function dispatchRoute_(route, method, query, token, body) {
     }
     var fUser = findUserByEmail_(fEmail);
     if (fUser) {
-      var code = String(Math.floor(100000 + Math.random() * 900000));
+      var codeSeed = bytesToHex_(
+        Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, Utilities.getUuid() + ':' + Date.now() + ':' + randomHex_(8))
+      );
+      var codeNum = parseInt(codeSeed.slice(0, 8), 16) % 900000 + 100000;
+      var code = String(codeNum);
       upsertJsonRecord_(SHEET_RESETS, fEmail, {
         codeHash: hashPassword_(code),
         expiresAt: Date.now() + 15 * 60 * 1000,
+        attempts: 0,
       });
       try {
         MailApp.sendEmail({
@@ -1099,12 +1163,29 @@ function dispatchRoute_(route, method, query, token, body) {
     var rEmail = String(body.email || '').trim().toLowerCase();
     var rCode = String(body.code || '').trim();
     var rNewPass = String(body.newPassword || '');
-    if (rNewPass.length < 8) {
-      return { status: 400, error: 'New password must be at least 8 characters.' };
+    if (!checkRateLimit_('reset-verify:' + rEmail, 15, 15 * 60 * 1000)) {
+      return { status: 429, error: 'Too many reset attempts. Please wait 15 minutes.' };
+    }
+    if (!rEmail || !/^\d{6}$/.test(rCode) || rNewPass.length < 8 || rNewPass.length > 128) {
+      return { status: 400, error: 'Email, valid 6-digit reset code, and new password (8–128 chars) are required.' };
     }
     var rRec = getJsonRecord_(SHEET_RESETS, rEmail);
+    if (!rRec || rRec.data.expiresAt < Date.now() || Number(rRec.data.attempts || 0) >= 5) {
+      if (rRec) deleteJsonRecord_(SHEET_RESETS, rEmail);
+      return { status: 400, error: 'Invalid or expired reset code.' };
+    }
     var rUser = findUserByEmail_(rEmail);
-    if (!rRec || !rUser || rRec.data.expiresAt < Date.now() || !verifyPassword_(rCode, rRec.data.codeHash)) {
+    if (!rUser || !verifyPassword_(rCode, rRec.data.codeHash)) {
+      var nextAttempts = Number(rRec.data.attempts || 0) + 1;
+      if (nextAttempts >= 5) {
+        deleteJsonRecord_(SHEET_RESETS, rEmail);
+      } else {
+        upsertJsonRecord_(SHEET_RESETS, rEmail, {
+          codeHash: rRec.data.codeHash,
+          expiresAt: rRec.data.expiresAt,
+          attempts: nextAttempts,
+        });
+      }
       return { status: 400, error: 'Invalid or expired reset code.' };
     }
     rUser.passwordHash = hashPassword_(rNewPass);
@@ -1153,63 +1234,11 @@ function handleWorkspaceRoutes_(route, method, query, user, body) {
   }
 
   if (route === '/api/workspace/extras' && method === 'PUT') {
-    var patch = body.extras || {};
-    var allowed = [
-      'frozenDates', 'customDriveUrl', 'mockLogs', 'rpSkillLogs', 'reasoningSinks',
-      'wrongSnippets', 'drillCounters', 'essays', 'editorials', 'translations',
-      'formattingAudits', 'judgments', 'examForms', 'importedSlotSignatures',
-      'lastBackupAt', 'cbtStrategy', 'cutoffConfig', 'examBagChecklists',
-      'pitmanDrills', 'essayQuotes', 'essayRubrics', 'partnerByGroup',
-      'savedCaseRoutines', 'chronotype', 'holidayDates', 'passageTracker',
-      'legalPhrasebook', 'grammarErrorTally', 'guessTracker', 'pyqMastered',
-      'taperModeOverride', 'taperBedtime', 'mockTemplateId', 'syllabusProgress',
-      'syllabusCustomTopics', 'pomodoroAutoComplete', 'showStenoTools',
-      'sharedRoutineCode', 'goalPlans', 'customCases',
-      'uiTheme', 'uiAccent', 'uiLang', 'uiAlarms', 'uiEyeBreak',
-      'pyqProgress', 'pyqPystProgress', 'pyqPystAccuracy', 'pyqPyctProgress',
-      'pyqMatrixProgress', 'pyqWeeklyLogs', 'customPyqShifts', 'autoCarryOverdue',
-      'stenoAttendance', 'preferredExamShift', 'examShiftStart', 'examShiftEnd',
-      'dailyStartTimes', 'weeklySubjectTargets'
-    ];
-    var validAccents = ['indigo', 'emerald', 'cobalt', 'amber', 'rose', 'violet'];
-    for (var i = 0; i < allowed.length; i++) {
-      var k = allowed[i];
-      if (patch[k] !== undefined) {
-        if (k === 'customDriveUrl') {
-          ws.extras[k] = sanitizeUrl_(patch[k]);
-        } else if (k === 'uiTheme') {
-          ws.extras[k] = patch[k] === 'dark' ? 'dark' : 'light';
-        } else if (k === 'uiAccent') {
-          ws.extras[k] = validAccents.indexOf(String(patch[k])) >= 0 ? String(patch[k]) : 'indigo';
-        } else if (k === 'uiLang') {
-          ws.extras[k] = patch[k] === 'hi' ? 'hi' : 'en';
-        } else if (k === 'uiAlarms' || k === 'uiEyeBreak' || k === 'autoCarryOverdue') {
-          ws.extras[k] = Boolean(patch[k]);
-        } else if (k === 'pyqWeeklyLogs' || k === 'customPyqShifts' || k === 'stenoAttendance') {
-          ws.extras[k] = Array.isArray(patch[k]) ? patch[k] : [];
-        } else if (k === 'preferredExamShift') {
-          ws.extras[k] = (patch[k] === 'afternoon' || patch[k] === 'evening' || patch[k] === 'custom')
-            ? patch[k]
-            : 'morning';
-        } else if (k === 'examShiftStart' || k === 'examShiftEnd') {
-          var tStr = String(patch[k] || '').trim();
-          ws.extras[k] = /^\d{2}:\d{2}$/.test(tStr)
-            ? tStr
-            : (k === 'examShiftStart' ? '09:00' : '11:00');
-        } else if (k === 'mockLogs' && Array.isArray(patch[k])) {
-          ws.extras[k] = patch[k].slice(0, 500).map(function (m) {
-            if (!m || typeof m !== 'object') return m;
-            return Object.assign({}, m, { testUrl: m.testUrl ? sanitizeUrl_(m.testUrl) : '' });
-          });
-        } else if (k === 'examForms' && Array.isArray(patch[k])) {
-          ws.extras[k] = patch[k].slice(0, 100).map(function (f) {
-            if (!f || typeof f !== 'object') return f;
-            return Object.assign({}, f, { portalUrl: f.portalUrl ? sanitizeUrl_(f.portalUrl) : '' });
-          });
-        } else {
-          ws.extras[k] = patch[k];
-        }
-      }
+    var patch = sanitizeExtrasPatch_(body.extras);
+    var patchKeys = Object.keys(patch);
+    for (var pi = 0; pi < patchKeys.length; pi++) {
+      var pk = patchKeys[pi];
+      ws.extras[pk] = patch[pk];
     }
     saveWorkspace_(user.id, ws);
     return { status: 200, workspace: ws };
@@ -1218,16 +1247,42 @@ function handleWorkspaceRoutes_(route, method, query, user, body) {
   if (route === '/api/workspace/import' && method === 'POST') {
     var incoming = body.workspace || {};
     if (!Array.isArray(incoming.tasks)) return { status: 400, error: 'Invalid backup payload.' };
-    ws.tasks = incoming.tasks.slice(0, 1500);
-    ws.masterSlots = Array.isArray(incoming.masterSlots) ? incoming.masterSlots.slice(0, 300) : ws.masterSlots;
-    ws.reflections = Array.isArray(incoming.reflections) ? incoming.reflections.slice(0, 500) : ws.reflections;
-    ws.flashcards = Array.isArray(incoming.flashcards) ? incoming.flashcards.slice(0, 1000) : ws.flashcards;
-    ws.exams = Array.isArray(incoming.exams) ? incoming.exams.slice(0, 100) : ws.exams;
-    ws.milestones = Array.isArray(incoming.milestones) ? incoming.milestones.slice(0, 200) : ws.milestones;
+    ws.tasks = incoming.tasks.slice(0, 1500).filter(function (t) { return t && typeof t === 'object'; }).map(function (t) {
+      return Object.assign({}, t, {
+        refLink: t.refLink ? sanitizeUrl_(t.refLink) : '',
+      });
+    });
+    ws.masterSlots = Array.isArray(incoming.masterSlots)
+      ? incoming.masterSlots.slice(0, 300).filter(function (s) { return s && typeof s === 'object'; })
+      : ws.masterSlots;
+    ws.reflections = Array.isArray(incoming.reflections)
+      ? incoming.reflections.slice(0, 500).filter(function (r) { return r && typeof r === 'object'; })
+      : ws.reflections;
+    ws.flashcards = Array.isArray(incoming.flashcards)
+      ? incoming.flashcards.slice(0, 1000).filter(function (f) { return f && typeof f === 'object'; })
+      : ws.flashcards;
+    ws.exams = Array.isArray(incoming.exams)
+      ? incoming.exams.slice(0, 100).filter(function (e) { return e && typeof e === 'object'; })
+      : ws.exams;
+    ws.milestones = Array.isArray(incoming.milestones)
+      ? incoming.milestones.slice(0, 200).filter(function (m) { return m && typeof m === 'object'; })
+      : ws.milestones;
     if (typeof incoming.scratchpad === 'string') ws.scratchpad = incoming.scratchpad.slice(0, 12000);
-    if (incoming.gkProgress && typeof incoming.gkProgress === 'object') ws.gkProgress = incoming.gkProgress;
-    if (incoming.extras && typeof incoming.extras === 'object') {
-      ws.extras = Object.assign(defaultExtras_(), incoming.extras);
+    if (incoming.gkProgress && typeof incoming.gkProgress === 'object' && !Array.isArray(incoming.gkProgress)) {
+      var safeGk = {};
+      Object.keys(incoming.gkProgress).forEach(function (gkKey) {
+        var gkDay = Number(gkKey);
+        if (isFinite(gkDay) && Math.floor(gkDay) === gkDay && gkDay >= 1 && gkDay <= 30) {
+          var gkVal = incoming.gkProgress[gkKey];
+          if (gkVal && typeof gkVal === 'object') {
+            safeGk[gkDay] = { done: Boolean(gkVal.done), revised: Boolean(gkVal.revised) };
+          }
+        }
+      });
+      ws.gkProgress = safeGk;
+    }
+    if (incoming.extras && typeof incoming.extras === 'object' && !Array.isArray(incoming.extras)) {
+      ws.extras = Object.assign(defaultExtras_(), sanitizeExtrasPatch_(incoming.extras));
     }
     saveWorkspace_(user.id, ws);
     return { status: 200, workspace: ws };
@@ -1346,7 +1401,7 @@ function handleWorkspaceRoutes_(route, method, query, user, body) {
   if (route === '/api/tasks/swap-order' && method === 'POST') {
     var srcIdx = ws.tasks.findIndex(function (t) { return t.id === body.sourceId; });
     var dstIdx = ws.tasks.findIndex(function (t) { return t.id === body.targetId; });
-    if (srcIdx >= 0 && dstIdx >= 0) {
+    if (srcIdx >= 0 && dstIdx >= 0 && ws.tasks[srcIdx].date === ws.tasks[dstIdx].date) {
       var sStart = ws.tasks[srcIdx].startTime;
       var sEnd = ws.tasks[srcIdx].endTime;
       ws.tasks[srcIdx].startTime = ws.tasks[dstIdx].startTime;
@@ -1365,10 +1420,14 @@ function handleWorkspaceRoutes_(route, method, query, user, body) {
     var movedCount = 0;
     var pending = ws.tasks.filter(function (t) { return t.date === srcDate && t.status !== 'Completed'; });
     if (mode === 'shift-later-today') {
-      var off = Math.max(15, Number(body.offsetMins) || 60);
+      var rawOff = Number(body.offsetMins);
+      var off = Math.max(15, Math.min(360, isFinite(rawOff) ? Math.round(rawOff) : 60));
       for (var s = 0; s < pending.length; s++) {
-        pending[s].startTime = minsToTime_(timeToMins_(pending[s].startTime) + off);
-        pending[s].endTime = minsToTime_(timeToMins_(pending[s].endTime) + off);
+        var curDur = Math.max(15, timeToMins_(pending[s].endTime) - timeToMins_(pending[s].startTime));
+        var maxStart = Math.max(0, 23 * 60 + 55 - curDur);
+        var nextStart = Math.min(maxStart, timeToMins_(pending[s].startTime) + off);
+        pending[s].startTime = minsToTime_(nextStart);
+        pending[s].endTime = minsToTime_(Math.min(23 * 60 + 55, nextStart + curDur));
         movedCount++;
       }
       targetDate = srcDate;
@@ -1540,15 +1599,39 @@ function handleWorkspaceRoutes_(route, method, query, user, body) {
   if (m && method === 'PATCH') {
     var ut = ws.tasks.find(function (t) { return t.id === m[1]; });
     if (!ut) return { status: 404, error: 'Task not found.' };
-    if (body.taskName !== undefined) ut.taskName = String(body.taskName).trim().slice(0, 220);
-    if (body.subject !== undefined) ut.subject = String(body.subject).trim().slice(0, 80);
-    if (body.status !== undefined) ut.status = body.status;
+    if (body.taskName !== undefined) {
+      var nextName = String(body.taskName).trim().slice(0, 220);
+      if (nextName) ut.taskName = nextName;
+    }
+    if (body.subject !== undefined) {
+      var nextSubj = String(body.subject).trim().slice(0, 80);
+      if (nextSubj) ut.subject = nextSubj;
+    }
+    if (body.status !== undefined && /^(Pending|In Progress|Completed)$/.test(String(body.status))) {
+      ut.status = body.status;
+    }
     if (body.notes !== undefined) ut.notes = String(body.notes).trim().slice(0, 1000);
-    if (body.priority !== undefined) ut.priority = body.priority;
+    if (body.priority !== undefined && /^(Q1|Q2|Q3|Q4)$/.test(String(body.priority))) {
+      ut.priority = body.priority;
+    }
     if (body.date !== undefined) ut.date = validDate_(body.date);
-    if (body.startTime !== undefined) ut.startTime = cleanTime_(body.startTime);
-    if (body.endTime !== undefined) ut.endTime = cleanTime_(body.endTime);
-    if (body.refLink !== undefined) ut.refLink = sanitizeUrl_(body.refLink);
+    if (body.startTime !== undefined || body.endTime !== undefined) {
+      var nextStart = body.startTime !== undefined ? cleanTime_(body.startTime) : ut.startTime;
+      var nextEnd = body.endTime !== undefined ? cleanTime_(body.endTime) : ut.endTime;
+      if (timeToMins_(nextEnd) <= timeToMins_(nextStart)) {
+        return { status: 400, error: 'End time must be after start time.' };
+      }
+      ut.startTime = nextStart;
+      ut.endTime = nextEnd;
+    }
+    if (body.refLink !== undefined) {
+      var rawRef = String(body.refLink).trim();
+      var safeRef = rawRef ? sanitizeUrl_(rawRef) : '';
+      if (rawRef && !safeRef) {
+        return { status: 400, error: 'Invalid reference link protocol.' };
+      }
+      ut.refLink = safeRef;
+    }
     saveWorkspace_(user.id, ws);
     return { status: 200, task: ut, workspace: ws };
   }
@@ -1832,9 +1915,14 @@ function handleWorkspaceRoutes_(route, method, query, user, body) {
     var shB = getJsonRecord_(SHEET_SHARES, impCode);
     if (!shB) return { status: 404, error: 'Shared routine not found.' };
     var impSlots = (shB.data.slots || []).map(function (s) {
-      return Object.assign({}, s, { id: 'ms_' + randomHex_(5) });
+      return Object.assign({}, s, {
+        id: 'ms_' + randomHex_(5),
+        startTime: cleanTime_(s.startTime || '09:00'),
+        endTime: cleanTime_(s.endTime || '10:00'),
+      });
     });
     ws.masterSlots = impSlots;
+    ws.activePresetId = null;
     saveWorkspace_(user.id, ws);
     return { status: 200, workspace: ws, importedCount: impSlots.length };
   }
@@ -1842,13 +1930,21 @@ function handleWorkspaceRoutes_(route, method, query, user, body) {
   // --- Reflections, Flashcards, Exams, Milestones, Scratchpad, GK ---
   if (route === '/api/reflections' && method === 'PUT') {
     var refDate = validDate_(body.date);
+    var parsedSleep;
+    if (body.sleepHours !== undefined && body.sleepHours !== '' && body.sleepHours !== null) {
+      var sleepNum = Number(body.sleepHours);
+      if (isFinite(sleepNum)) {
+        parsedSleep = Math.max(0, Math.min(24, sleepNum));
+      }
+    }
+    var validEnergy = /^(Low|Med|High)$/.test(String(body.energy || '')) ? String(body.energy) : undefined;
     ws.reflections = ws.reflections.filter(function (r) { return r.date !== refDate; });
     ws.reflections.push({
       date: refDate,
       score: String(body.score || '').slice(0, 10),
       journal: String(body.journal || '').slice(0, 3000),
-      sleepHours: body.sleepHours !== undefined ? Number(body.sleepHours) : undefined,
-      energy: body.energy,
+      sleepHours: parsedSleep,
+      energy: validEnergy,
     });
     saveWorkspace_(user.id, ws);
     return { status: 200, workspace: ws };
@@ -1900,10 +1996,14 @@ function handleWorkspaceRoutes_(route, method, query, user, body) {
   if (m && method === 'PATCH') {
     var fc = ws.flashcards.find(function (c) { return c.id === m[1]; });
     if (!fc) return { status: 404, error: 'Flashcard not found.' };
-    var quality = Number(body.quality);
+    var rawQ = Number(body.quality);
+    var quality = (rawQ === 0 || rawQ === 2 || rawQ === 4 || rawQ === 5) ? rawQ : 4;
     var reps = Number(fc.repetitions || 0);
     var interval = Number(fc.intervalDays || 1);
     var ef = Number(fc.easeFactor || 2.5);
+    if (!isFinite(reps) || reps < 0) reps = 0;
+    if (!isFinite(interval) || interval < 1) interval = 1;
+    if (!isFinite(ef) || ef < 1.3) ef = 2.5;
     if (quality < 3) {
       reps = 0;
       interval = 1;
@@ -1932,6 +2032,7 @@ function handleWorkspaceRoutes_(route, method, query, user, body) {
     var exTitle = String(body.title || '').trim().slice(0, 120);
     if (!exTitle) return { status: 400, error: 'Exam title is required.' };
     ws.exams.push({ id: 'ex_' + randomHex_(5), title: exTitle, date: validDate_(body.date) });
+    if (!ws.pinnedExamTitle) ws.pinnedExamTitle = exTitle;
     saveWorkspace_(user.id, ws);
     return { status: 201, workspace: ws };
   }
@@ -1946,13 +2047,22 @@ function handleWorkspaceRoutes_(route, method, query, user, body) {
   if (m && method === 'PUT') {
     var ex = ws.exams.find(function (x) { return x.id === m[1]; });
     if (!ex) return { status: 404, error: 'Exam not found.' };
-    ex.title = String(body.title || ex.title).trim().slice(0, 120);
+    var oldExTitle = ex.title;
+    if (body.title !== undefined) {
+      var trimmedExTitle = String(body.title).trim().slice(0, 120);
+      if (trimmedExTitle) ex.title = trimmedExTitle;
+    }
     ex.date = validDate_(body.date || ex.date);
+    if (ws.pinnedExamTitle === oldExTitle) ws.pinnedExamTitle = ex.title;
     saveWorkspace_(user.id, ws);
     return { status: 200, workspace: ws };
   }
   if (m && method === 'DELETE') {
+    var delEx = ws.exams.find(function (x) { return x.id === m[1]; });
     ws.exams = ws.exams.filter(function (x) { return x.id !== m[1]; });
+    if (delEx && ws.pinnedExamTitle === delEx.title) {
+      ws.pinnedExamTitle = ws.exams.length > 0 ? ws.exams[0].title : '';
+    }
     saveWorkspace_(user.id, ws);
     return { status: 200, workspace: ws };
   }
@@ -1992,7 +2102,9 @@ function handleWorkspaceRoutes_(route, method, query, user, body) {
 
   if (route === '/api/gk-progress' && method === 'PUT') {
     var dayNum = Number(body.day);
-    if (dayNum < 1 || dayNum > 30) return { status: 400, error: 'Invalid GK day.' };
+    if (!isFinite(dayNum) || Math.floor(dayNum) !== dayNum || dayNum < 1 || dayNum > 30) {
+      return { status: 400, error: 'Invalid GK day.' };
+    }
     var prev = ws.gkProgress[dayNum] || { done: false, revised: false };
     ws.gkProgress[dayNum] = {
       done: body.done !== undefined ? Boolean(body.done) : prev.done,
@@ -2391,7 +2503,11 @@ function handleGroupRoutes_(route, method, query, user, body) {
   }
 
   if (route === '/api/groups/join' && method === 'POST') {
-    var inv = String(body.inviteCode || '').trim().toUpperCase();
+    if (!checkRateLimit_('grp-join:' + user.id, 30, 15 * 60 * 1000)) {
+      return { status: 429, error: 'Too many join attempts. Please wait a few minutes.' };
+    }
+    var inv = String(body.inviteCode || '').trim().toUpperCase().slice(0, 16);
+    if (!inv) return { status: 400, error: 'A valid invite code is required.' };
     var allGrps = readAllJsonRows_(SHEET_GROUPS);
     var matchG = null;
     for (var i = 0; i < allGrps.length; i++) {

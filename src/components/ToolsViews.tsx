@@ -1285,7 +1285,7 @@ export const AnalyticsView: React.FC<{
 
     ctx.fillStyle = '#94a3b8';
     ctx.font = '15px system-ui, -apple-system, sans-serif';
-    ctx.fillText(`Generated ${new Date().toISOString().slice(0, 10)} · Ranjan Pathshala`, 56, 582);
+    ctx.fillText(`Generated ${getLocalDateISO()} · Ranjan Pathshala`, 56, 582);
 
     const url = canvas.toDataURL('image/png');
     const a = document.createElement('a');

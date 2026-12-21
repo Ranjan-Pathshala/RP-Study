@@ -30,11 +30,12 @@ export function cleanTimeDisplay(val: string | undefined | null): string {
   const match = str.match(/(\d{1,2}):(\d{2})\s*(am|pm)?/i);
   if (!match) return '00:00';
   let hours = parseInt(match[1], 10);
-  const minutes = match[2];
+  const minsNum = Math.max(0, Math.min(59, parseInt(match[2], 10) || 0));
   const ampm = match[3]?.toLowerCase();
   if (ampm === 'pm' && hours < 12) hours += 12;
   if (ampm === 'am' && hours === 12) hours = 0;
-  return `${String(hours).padStart(2, '0')}:${minutes}`;
+  hours = Math.max(0, Math.min(23, hours));
+  return `${String(hours).padStart(2, '0')}:${String(minsNum).padStart(2, '0')}`;
 }
 
 export function timeToMinutes(timeStr: string): number {
@@ -304,6 +305,7 @@ export function addDaysISO(dateStr: string, days: number): string {
 }
 
 export function minutesToTime(totalMinutes: number): string {
+  if (!Number.isFinite(totalMinutes)) return '00:00';
   const clamped = Math.max(0, Math.min(23 * 60 + 59, Math.round(totalMinutes)));
   const h = Math.floor(clamped / 60);
   const m = clamped % 60;
@@ -1039,9 +1041,12 @@ export function buildGoalRangeTasks(options: BuildGoalRangeOptions): {
   const cleanTitle = String(options.title || 'Study Goal').trim().slice(0, 80);
   const cleanSubject = String(options.subject || 'General').trim().slice(0, 60);
   const unitLabel = String(options.unitLabel || '').trim().slice(0, 24);
-  const startNum = Math.max(0, Math.floor(Number(options.startNum) || 1));
-  const endNum = Math.max(startNum, Math.floor(Number(options.endNum) || startNum));
-  const perDay = Math.max(1, Math.floor(Number(options.perDay) || 1));
+  const rawStartNum = Number(options.startNum);
+  const startNum = Math.max(0, Number.isFinite(rawStartNum) ? Math.floor(rawStartNum) : 1);
+  const rawEndNum = Number(options.endNum);
+  const endNum = Math.max(startNum, Number.isFinite(rawEndNum) ? Math.floor(rawEndNum) : startNum);
+  const rawPerDay = Number(options.perDay);
+  const perDay = Math.max(1, Number.isFinite(rawPerDay) ? Math.floor(rawPerDay) : 1);
   const durationMins = Math.max(15, Math.min(240, Math.round(Number(options.durationMins) || 30)));
   const preferredStart = cleanTimeDisplay(options.preferredStart || '09:00');
   const priority: PriorityQuadrant = options.priority || 'Q1';

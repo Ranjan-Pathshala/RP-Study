@@ -1588,12 +1588,12 @@ export default function App() {
                 >
                   <Menu className="w-5 h-5" />
                 </button>
-                <h1
+                <div
                   className="font-bold text-base sm:text-lg tracking-tight text-slate-900 dark:text-white truncate"
                   style={{ fontFamily: 'var(--font-display)' }}
                 >
                   {sectionLabels[activeSection]}
-                </h1>
+                </div>
                 {pinnedExamCountdown && (
                   <button
                     type="button"
