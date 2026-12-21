@@ -412,6 +412,16 @@ export const StudyGroupsView: React.FC<StudyGroupsViewProps> = ({
           return;
         }
 
+        if (data.type === 'group:deleted' && data.groupId) {
+          setGroups((prev) => prev.filter((g) => g.id !== data.groupId));
+          if (selectedGroupIdRef.current === data.groupId) {
+            setSelectedGroupId(null);
+            setMessages([]);
+            setOnlineUserIds([]);
+          }
+          return;
+        }
+
         if (data.type === 'group:message' && data.message) {
           if (data.message.groupId === selectedGroupIdRef.current) {
             setMessages((prev) =>

@@ -105,13 +105,6 @@ const resetCodeStore = new Map<
   { codeHash: string; expiresAt: number; attempts: number }
 >();
 
-function pruneResetCodes(): void {
-  const now = Date.now();
-  for (const [k, v] of resetCodeStore.entries()) {
-    if (v.expiresAt <= now) resetCodeStore.delete(k);
-  }
-}
-
 function createRateLimiter(maxRequests: number, windowMs: number, errorMessage: string) {
   const buckets = new Map<string, { count: number; resetAt: number }>();
   return (req: Request, res: Response): boolean => {
@@ -767,26 +760,11 @@ app.post('/api/auth/forgot-password', (req: Request, res: Response) => {
     res.status(400).json({ error: 'Please enter a valid email address.' });
     return;
   }
-  const user = db.users.find((u) => u.email === email);
-  if (user) {
-    pruneResetCodes();
-    const code = String(crypto.randomInt(100000, 999999));
-    const codeHash = crypto.createHash('sha256').update(code).digest('hex');
-    resetCodeStore.set(email, {
-      codeHash,
-      expiresAt: Date.now() + 15 * 60 * 1000,
-      attempts: 0,
-    });
-    if (process.env.NODE_ENV !== 'production') {
-      console.info(`[Auth] Password reset code issued for ${email}.`);
-    }
-  }
-
-  // Uniform response prevents email enumeration and never exposes reset codes over HTTP.
-  res.json({
-    ok: true,
-    message:
-      'If an account exists for that email, a 6-digit reset code has been issued (valid for 15 minutes).',
+  // Standalone Express mode does not include an outbound SMTP/email transport.
+  // Returning a uniform 503 avoids leaking whether an account exists and avoids trapping users.
+  res.status(503).json({
+    error:
+      'Password reset emails are not configured on this server. If you signed up using the Google Apps Script backend, reset your password there or contact the administrator.',
   });
 });
 
@@ -3248,6 +3226,14 @@ app.delete('/api/groups/:id', requireAuth, (req: AuthedRequest, res: Response) =
   db.groups = db.groups.filter((g) => g.id !== group.id);
   delete db.messages[group.id];
   activeCalls.delete(group.id);
+  for (const client of wsClients) {
+    if (client.groupId === group.id) {
+      if (client.ws.readyState === WebSocket.OPEN) {
+        client.ws.send(JSON.stringify({ type: 'group:deleted', groupId: group.id }));
+      }
+      client.groupId = null;
+    }
+  }
   saveDatabase(db);
   res.json({ ok: true });
 });
@@ -3780,6 +3766,21 @@ async function startServer() {
   server.listen(PORT, '0.0.0.0', () => {
     console.log(`Ranjan Pathshala Study Hub running on http://0.0.0.0:${PORT}`);
   });
+
+  const shutdown = () => {
+    for (const client of wsClients) {
+      try {
+        client.ws.close(1001, 'Server shutting down');
+      } catch {
+        // ignore
+      }
+    }
+    wss.close();
+    server.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 5000).unref();
+  };
+  process.once('SIGTERM', shutdown);
+  process.once('SIGINT', shutdown);
 }
 
 startServer();

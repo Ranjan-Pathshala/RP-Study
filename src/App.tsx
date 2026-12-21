@@ -575,7 +575,7 @@ export default function App() {
       setWorkspace((prev) =>
         prev
           ? {
-              ...res.workspace,
+              ...prev,
               extras: {
                 ...res.workspace.extras,
                 ...latestExtrasRef.current,
@@ -729,11 +729,25 @@ export default function App() {
 
   useEffect(() => {
     setUnauthorizedHandler(() => {
+      if (extrasSyncTimerRef.current !== null) {
+        window.clearTimeout(extrasSyncTimerRef.current);
+        extrasSyncTimerRef.current = null;
+      }
+      if (scratchpadTimer.current !== null) {
+        window.clearTimeout(scratchpadTimer.current);
+        scratchpadTimer.current = null;
+      }
+      pendingExtrasPatchRef.current = {};
       audioStudio.stopAmbient();
       clearApiCache();
       setAmbientMode('off');
       setUser(null);
       setWorkspace(null);
+      setUserGroups([]);
+      setScratchpadDraft('');
+      setDriveUrlDraft('');
+      setAlarmToast(null);
+      setEyeBreakToast(false);
       setWorkspaceLoadError(null);
       setApiError(null);
       setSessionNotice('Your session expired. Please sign in again.');
@@ -748,6 +762,14 @@ export default function App() {
     return () => {
       setUnauthorizedHandler(null);
       window.removeEventListener('unhandledrejection', onUnhandledRejection);
+      if (scratchpadTimer.current !== null) {
+        window.clearTimeout(scratchpadTimer.current);
+        scratchpadTimer.current = null;
+      }
+      if (extrasSyncTimerRef.current !== null) {
+        window.clearTimeout(extrasSyncTimerRef.current);
+        extrasSyncTimerRef.current = null;
+      }
     };
   }, [showApiError]);
 
@@ -865,6 +887,10 @@ export default function App() {
       window.clearTimeout(extrasSyncTimerRef.current);
       extrasSyncTimerRef.current = null;
     }
+    if (scratchpadTimer.current !== null) {
+      window.clearTimeout(scratchpadTimer.current);
+      scratchpadTimer.current = null;
+    }
     pendingExtrasPatchRef.current = {};
     audioStudio.stopAmbient();
     setAmbientMode('off');
@@ -873,6 +899,11 @@ export default function App() {
     clearApiCache();
     setUser(null);
     setWorkspace(null);
+    setUserGroups([]);
+    setScratchpadDraft('');
+    setDriveUrlDraft('');
+    setAlarmToast(null);
+    setEyeBreakToast(false);
     setWorkspaceLoadError(null);
     setApiError(null);
     setSessionNotice(null);

@@ -2067,9 +2067,9 @@ export const DailyScheduleView: React.FC<DailyScheduleViewProps> = ({
               type="text"
               value={quickText}
               onChange={(e) => setQuickText(e.target.value)}
-              placeholder="Quick add study task (e.g. Polity Articles, Vocab, Mock) — auto-slots..."
+              placeholder="Quick add task (e.g. Polity, Vocab, Mock)..."
               aria-label="Quick add study task"
-              className="flex-1 px-3 py-2 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+              className="flex-1 min-w-[180px] px-3 py-2 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
             />
             <div className="flex flex-wrap items-center gap-1.5">
               <button
